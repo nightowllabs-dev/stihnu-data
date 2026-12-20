@@ -1,0 +1,62 @@
+name: Timetables
+
+on:
+  schedule:
+    - cron: "17 2 * * *"   # nightly, after PID/KORDIS publish
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: timetables
+  cancel-in-progress: false
+
+env:
+  TAG: timetables
+  JMK_ARCHIVE: https://github.com/gjumle/zpozdeni_mhd/releases/download/gtfs/gtfs_2026-12-12.zip
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - name: Previous packs (kept if a region fails today)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir -p out
+          gh release download "$TAG" -D out -p '*.ttgz' || true
+
+      - name: Prague (PID)
+        continue-on-error: true
+        run: |
+          curl -fsSL --retry 3 -o pid.zip https://data.pid.cz/PID_GTFS.zip
+          java -Xmx5g -jar tools/feed-builder.jar build pid.zip praha.bin --days 14
+          cp praha.bin.gz out/praha.ttgz
+
+      - name: South Moravia (IDS JMK)
+        continue-on-error: true
+        run: |
+          # KORDIS currently publishes gtfs.zip without trips.txt: build from the last complete feed
+          # and map its trip ids to the live ones via api.txt (Linka/CVlaku pairs).
+          curl -fsSL --retry 3 -o jmk-live.zip https://kordis-jmk.cz/gtfs/gtfs.zip
+          curl -fsSL --retry 3 -o jmk-static.zip "$JMK_ARCHIVE"
+          mkdir -p live static
+          unzip -o -q jmk-live.zip -d live
+          unzip -o -q jmk-static.zip -d static
+          if [ -f live/trips.txt ]; then SRC=live; REMAP=""; else SRC=static; REMAP="--remap-api static/api.txt live/api.txt"; fi
+          java -Xmx5g -jar tools/feed-builder.jar build "$SRC" jmk.bin --days 14 $REMAP
+          cp jmk.bin.gz out/jmk.ttgz
+
+      - name: Index
+        run: java -jar tools/feed-builder.jar index out
+
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Timetables" --notes "Nightly Stihnu timetable packs."
+          gh release upload "$TAG" out/*.ttgz out/index.json --clobber
