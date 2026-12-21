@@ -74,6 +74,16 @@ jobs:
           fi
           ls -la walk.osm.pbf
 
+      - name: Share the walking network (testing the feed builder locally)
+        if: hashFiles('walk.osm.pbf') != ''
+        continue-on-error: true
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          if ! gh release view osm-walk >/dev/null 2>&1; then
+            gh release create osm-walk walk.osm.pbf --title "OSM walking network (Czechia)" \
+              --notes "Ways people walk on, filtered from the Geofabrik extract. © OpenStreetMap contributors, ODbL 1.0."
+          fi
+
       - name: Build national GTFS (CIS JŘ + PID + IDS JMK, OSM positions)
         run: |
           START="$(TZ=Europe/Prague date +%F)"
