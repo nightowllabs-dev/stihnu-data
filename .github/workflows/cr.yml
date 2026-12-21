@@ -32,7 +32,9 @@ jobs:
       # Overpass is a shared service: query it at most once a week.
       - uses: actions/cache@v4
         with:
-          path: work/src/cz_stops.tsv
+          path: |
+            work/src/cz_stops.tsv
+            work/src/border_stops.tsv
           key: ${{ steps.week.outputs.key }}
           restore-keys: osm-
 
