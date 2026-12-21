@@ -36,9 +36,18 @@ jobs:
           key: ${{ steps.week.outputs.key }}
           restore-keys: osm-
 
+      # KORDIS publishes trips.txt again since 18.12.2026 and its live feed uses those trip_ids.
+      # Use the live build whenever it is complete; the pre-timetable-change archive only as a fallback.
+      - name: Pick IDS JMK source
+        run: |
+          curl -fsSL --retry 3 -o jmk-check.zip https://kordis-jmk.cz/gtfs/gtfs.zip
+          if unzip -l jmk-check.zip | grep -q ' trips.txt$'; then
+            echo "JMK_GTFS=https://kordis-jmk.cz/gtfs/gtfs.zip" >> "$GITHUB_ENV"; echo "IDS JMK: live feed"
+          else
+            echo "JMK_GTFS=$JMK_ARCHIVE" >> "$GITHUB_ENV"; echo "IDS JMK: archive + remap"
+          fi
+
       - name: Build national GTFS (CIS JŘ + PID + IDS JMK, OSM positions)
-        env:
-          JMK_GTFS: ${{ env.JMK_ARCHIVE }}
         run: |
           START="$(TZ=Europe/Prague date +%F)"
           tools/cr/build_cr.sh "$PWD/work" "$PWD/gtfs-out" "$START" 14
