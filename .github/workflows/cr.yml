@@ -60,7 +60,14 @@ jobs:
         run: |
           if [ ! -s walk.osm.pbf ]; then
             sudo apt-get install -y -qq osmium-tool >/dev/null
-            curl -fsSL --retry 3 -o cz.osm.pbf https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf
+            # Geofabrik refuses connections from GitHub runners at times: fall back to the OSM France mirror.
+            for u in https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf \
+                     https://download.openstreetmap.fr/extracts/europe/czech_republic-latest.osm.pbf; do
+              curl -fsSL --retry 3 --connect-timeout 20 -o cz.osm.pbf "$u" && break
+              echo "::warning::OSM download failed: $u"; rm -f cz.osm.pbf
+            done
+            [ -s cz.osm.pbf ]
+            ls -la cz.osm.pbf
             osmium tags-filter cz.osm.pbf w/highway w/railway=platform w/public_transport=platform w/indoor=corridor \
               --overwrite -o walk.tmp.pbf
             rm -f cz.osm.pbf; mv walk.tmp.pbf walk.osm.pbf
