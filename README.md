@@ -7,6 +7,10 @@ of the [`timetables` release](../../releases/tag/timetables): `index.json` plus 
 
 - **PID** (Prague and Central Bohemia): ROPID / Golemio, [data.pid.cz](https://data.pid.cz), CC BY 4.0.
 - **IDS JMK** (South Moravia): KORDIS JMK, [kordis-jmk.cz/gtfs](https://kordis-jmk.cz/gtfs/), CC BY 4.0.
+- **Whole Czechia** (`cr.ttgz`, [`Whole Czechia` workflow](.github/workflows/cr.yml)): trains and buses from
+  CIS JŘ ([portal.cisjr.cz](https://portal.cisjr.cz), Ministry of Transport, free re-use), merged with PID and IDS JMK.
+  Stop positions © OpenStreetMap contributors ([ODbL](https://www.openstreetmap.org/copyright)), matched by
+  [`tools/cr`](tools/cr).
 
 The packs are a derived, compact binary form of these GTFS feeds.
 

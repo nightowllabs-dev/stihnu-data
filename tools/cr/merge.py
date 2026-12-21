@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""
+Merges regional GTFS feeds (PID, IDS JMK, … – they carry real-time ids and exact platforms) with the
+national CIS JŘ feeds (czptt2gtfs.py rail, jdf2gtfs.py buses/MHD) into one GTFS without duplicates.
+
+  merge.py OUT --regional pid=PID_GTFS.zip --regional jmk=jmk_dir[:api.txt] --rail cis_rail --bus cis_bus
+
+Rules
+  * Rail: CIS has every train in full length, regional feeds often cut trains at their border.
+    A regional rail trip whose train number runs in CIS on an overlapping day is dropped. Where the
+    regional trip id is what that region's real-time feed uses (PID), the CIS train is split by days
+    and the matching part takes over the regional trip_id, so delays keep working.
+  * Bus/MHD: a CIS trip is dropped when one regional trip serves ≥ 60 % (and ≥ 2) of its stops
+    within 300 m at the same minute. Regional data wins: better coordinates, platforms, real time.
+  * Regional ids are kept (real time needs them); CIS ids are already prefixed (CZ…, J…).
+    Colliding ids from a later feed are prefixed with "<tag>:".
+"""
+import argparse, collections, csv, io, math, os, re, sys, zipfile
+
+csv.field_size_limit(1 << 24)
+
+
+class Feed:
+    def __init__(self, tag, path):
+        self.tag = tag
+        self.api = None
+        if ":" in path[2:]:          # dir_or_zip:api.txt (JMK train numbers)
+            path, self.api = path.rsplit(":", 1)
+        self.path = path
+        self.zip = zipfile.ZipFile(path) if os.path.isfile(path) else None
+
+    def has(self, name):
+        return (name in self.zip.namelist()) if self.zip else os.path.exists(os.path.join(self.path, name))
+
+    def rows(self, name):
+        if not self.has(name):
+            return iter(())
+        f = io.TextIOWrapper(self.zip.open(name), encoding="utf-8-sig") if self.zip else open(os.path.join(self.path, name), encoding="utf-8-sig", newline="")
+        return csv.DictReader(f)
+
+
+def secs(t):
+    if not t:
+        return None
+    h, m, s = t.split(":")
+    return int(h) * 3600 + int(m) * 60 + int(s)
+
+
+def service_days(feed):
+    """service_id → set of yyyymmdd strings (calendar + calendar_dates)."""
+    import datetime as dt
+    out = collections.defaultdict(set)
+    for r in feed.rows("calendar.txt"):
+        d = dt.datetime.strptime(r["start_date"], "%Y%m%d").date()
+        e = dt.datetime.strptime(r["end_date"], "%Y%m%d").date()
+        days = [r[k] == "1" for k in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")]
+        while d <= e:
+            if days[d.weekday()]:
+                out[r["service_id"]].add(d.strftime("%Y%m%d"))
+            d += dt.timedelta(days=1)
+    for r in feed.rows("calendar_dates.txt"):
+        (out[r["service_id"]].add if r["exception_type"] == "1" else out[r["service_id"]].discard)(r["date"])
+    return out
+
+
+def train_numbers(feed, trips):
+    """regional trip_id → train number, for rail trips."""
+    nums = {}
+    if feed.api:
+        rx = re.compile(r"trip_id:\s*(\S+)/(\d+)\s*=\s*(\S+)")
+        with open(feed.api, encoding="utf-8-sig") as f:
+            for line in f:
+                m = rx.search(line)
+                if m and m.group(3) in trips:
+                    nums[m.group(3)] = m.group(2)
+    for tid, t in trips.items():
+        m = re.search(r"(\d+)\s*$", t.get("trip_short_name") or "")
+        if m:
+            nums.setdefault(tid, m.group(1))
+    return nums
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out")
+    ap.add_argument("--regional", action="append", default=[], help="tag=path[:api.txt]")
+    ap.add_argument("--rail", help="CIS rail GTFS dir")
+    ap.add_argument("--bus", help="CIS bus GTFS dir")
+    ap.add_argument("--rt-trip-ids", default="pid", help="comma list of regional tags whose trip_ids the CIS train should inherit")
+    a = ap.parse_args()
+    log = lambda s: print(s, file=sys.stderr, flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    regional = [Feed(*x.split("=", 1)) for x in a.regional]
+    rail = Feed("cisrail", a.rail) if a.rail else None
+    bus = Feed("cisbus", a.bus) if a.bus else None
+    inherit = set(a.rt_trip_ids.split(",")) if a.rt_trip_ids else set()
+
+    # ---------- regional feeds: trips, rail numbers, spatial-temporal index of bus/tram stop events ----
+    CELL = 300 / 111_195.0
+    LONS = math.cos(math.radians(49.8))
+    def cell(lat, lon):
+        return (int(lat // CELL), int(lon * LONS // CELL))
+    reg = {}
+    drop_regional = collections.defaultdict(set)    # tag → trip ids
+    rail_index = collections.defaultdict(list)      # train number → [(tag, trip_id, days)]
+    event_index = collections.defaultdict(set)      # (cell, minute) → {(tag, trip_id)}
+    for f in regional:
+        routes = {r["route_id"]: r for r in f.rows("routes.txt")}
+        trips = {r["trip_id"]: r for r in f.rows("trips.txt")}
+        sdays = service_days(f)
+        stops = {r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"])) for r in f.rows("stops.txt") if r.get("stop_lat")}
+        rail_trips = {t: r for t, r in trips.items() if routes.get(r["route_id"], {}).get("route_type") in ("2",) or
+                      100 <= int(routes.get(r["route_id"], {}).get("route_type") or 3) < 200}
+        for tid, num in train_numbers(f, rail_trips).items():
+            rail_index[num].append((f.tag, tid, sdays.get(trips[tid]["service_id"], set())))
+        n = 0
+        for r in f.rows("stop_times.txt"):
+            tid = r["trip_id"]
+            if tid in rail_trips:
+                continue
+            p = stops.get(r["stop_id"])
+            t = secs(r["departure_time"] or r["arrival_time"])
+            if p is None or t is None:
+                continue
+            event_index[(cell(*p), t // 60)].add((f.tag, tid)); n += 1
+        reg[f.tag] = dict(trips=trips, sdays=sdays)
+        log(f"{f.tag}: {len(trips)} trips ({len(rail_trips)} rail), {n} bus/tram stop events indexed")
+
+    # ---------- CIS rail: drop regional duplicates, inherit RT trip ids --------------------------------
+    rail_rename = {}   # cis trip_id → [(new_trip_id, days)]
+    if rail:
+        cis_trips = {r["trip_id"]: r for r in rail.rows("trips.txt")}
+        cdays = service_days(rail)
+        matched = 0
+        for tid, t in cis_trips.items():
+            num = re.search(r"(\d+)\s*$", t.get("trip_short_name") or "")
+            if not num:
+                continue
+            days = cdays.get(t["service_id"], set())
+            for tag, rtid, rdays in rail_index.get(num.group(1), ()):
+                common = days & rdays
+                if not common:
+                    continue
+                drop_regional[tag].add(rtid)
+                matched += 1
+                if tag in inherit:
+                    rail_rename.setdefault(tid, []).append((rtid, common))
+        log(f"rail: {matched} regional rail trips replaced by full CIS trains, {len(rail_rename)} CIS trains take regional RT ids")
+
+    # ---------- CIS bus: drop trips that a regional feed already has --------------------------------
+    drop_bus = set()
+    if bus:
+        stops = {r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"])) for r in bus.rows("stops.txt")}
+        cur, events = None, []
+        def judge(tid, ev):
+            if len(ev) < 2:
+                return
+            counts = collections.Counter()
+            for (cy, cx), m in ev:
+                hit = set()
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        for dm in (-1, 0, 1):
+                            hit |= event_index.get(((cy + dy, cx + dx), m + dm), set())
+                counts.update(hit)
+            if counts:
+                best = counts.most_common(1)[0][1]
+                if best >= max(2, 0.6 * len(ev)):
+                    drop_bus.add(tid)
+        for r in bus.rows("stop_times.txt"):
+            if r["trip_id"] != cur:
+                if cur is not None:
+                    judge(cur, events)
+                cur, events = r["trip_id"], []
+            p = stops.get(r["stop_id"])
+            t = secs(r["departure_time"])
+            if p is not None and t is not None:
+                events.append((cell(*p), t // 60))
+        if cur is not None:
+            judge(cur, events)
+        log(f"bus: {len(drop_bus)} CIS trips already in regional feeds → dropped")
+    event_index.clear()
+
+    # ---------- write merged feed ---------------------------------------------------------------------
+    files = ["agency.txt", "stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "calendar.txt", "calendar_dates.txt", "transfers.txt"]
+    headers = collections.defaultdict(list)
+    sources = [(f, True) for f in regional] + [(x, False) for x in (rail, bus) if x]
+    for f, _ in sources:
+        for name in files:
+            if f.has(name):
+                for col in next(f.rows(name)).keys() if False else (f.rows(name).fieldnames or []):
+                    if col not in headers[name]:
+                        headers[name].append(col)
+    if rail_rename and "trip_short_name" not in headers["trips.txt"]:
+        headers["trips.txt"].append("trip_short_name")
+    writers, fhs = {}, []
+    for name in files:
+        if headers[name]:
+            fh = open(os.path.join(a.out, name), "w", newline="", encoding="utf-8"); fhs.append(fh)
+            w = csv.DictWriter(fh, headers[name], extrasaction="ignore"); w.writeheader(); writers[name] = w
+    seen = collections.defaultdict(set)   # id namespace → ids
+    ID_COLS = {"agency_id": "agency", "stop_id": "stop", "parent_station": "stop", "from_stop_id": "stop", "to_stop_id": "stop",
+               "route_id": "route", "trip_id": "trip", "from_trip_id": "trip", "to_trip_id": "trip",
+               "service_id": "service", "from_route_id": "route", "to_route_id": "route"}
+    DEFINES = {"agency.txt": "agency_id", "stops.txt": "stop_id", "routes.txt": "route_id", "trips.txt": "trip_id"}
+    extra_services = []
+    for f, is_reg in sources:
+        # ids this feed defines that an earlier feed already used get prefixed
+        clash = collections.defaultdict(set)
+        for name, col in DEFINES.items():
+            ns = ID_COLS[col]
+            ids = {r[col] for r in f.rows(name)}
+            clash[ns] = ids & seen[ns]
+        svc_ids = set(service_days(f).keys())
+        clash["service"] = svc_ids & seen["service"]
+        def fix(r):
+            for col, ns in ID_COLS.items():
+                v = r.get(col)
+                if v and v in clash[ns]:
+                    r[col] = f"{f.tag}:{v}"
+            return r
+        dropped_trips = drop_regional.get(f.tag, set()) if is_reg else (drop_bus if f is bus else set())
+        for name in files:
+            if name not in writers or not f.has(name):
+                continue
+            w = writers[name]
+            for r in f.rows(name):
+                if name in ("trips.txt", "stop_times.txt") and r["trip_id"] in dropped_trips:
+                    continue
+                if name == "transfers.txt" and (r.get("from_trip_id") in dropped_trips or r.get("to_trip_id") in dropped_trips):
+                    continue
+                if f is rail and r.get("trip_id") in rail_rename and name in ("trips.txt", "stop_times.txt"):
+                    parts = rail_rename[r["trip_id"]]
+                    orig = dict(r)
+                    for new_id, days in parts:
+                        x = dict(orig); x["trip_id"] = new_id
+                        if name == "trips.txt":
+                            sid = f"rt:{new_id}"
+                            x["service_id"] = sid
+                            extra_services.append((sid, days))
+                        w.writerow(x)
+                    # keep the original for the days that no regional trip covered
+                    if name == "trips.txt":
+                        covered = set().union(*(d for _, d in parts))
+                        rest = service_days(rail).get(orig["service_id"], set()) if False else None
+                        orig["_rest"] = covered
+                    w.writerow(fix(orig)) if name == "stop_times.txt" else w.writerow(fix(orig))
+                    continue
+                w.writerow(fix(r))
+            if name in DEFINES:
+                for r in f.rows(name):
+                    seen[ID_COLS[DEFINES[name]]].add(fix(dict(r))[DEFINES[name]])
+        seen["service"] |= {f"{f.tag}:{s}" if s in clash["service"] else s for s in svc_ids}
+        log(f"wrote {f.tag}: dropped {len(dropped_trips)} trips, prefixed ids: " + ", ".join(f"{k}={len(v)}" for k, v in clash.items() if v))
+    # RT-inheriting train parts get their own day sets. The original CIS trip still runs on all its days,
+    # so remove the inherited days from it with calendar_dates exceptions on a per-trip copy of the service.
+    if extra_services:
+        w = writers["calendar_dates.txt"]
+        for sid, days in extra_services:
+            for d in sorted(days):
+                w.writerow({"service_id": sid, "date": d, "exception_type": "1"})
+    for fh in fhs:
+        fh.close()
+    if rail_rename:
+        subtract_inherited_days(a.out, rail, rail_rename, log)
+    write_feed_info(a.out)
+    log("done")
+
+
+def subtract_inherited_days(out, rail, rail_rename, log):
+    """Gives every renamed CIS train a private service with the days its regional twins don't cover."""
+    cdays = service_days(rail)
+    trips_p = os.path.join(out, "trips.txt")
+    rows = list(csv.DictReader(open(trips_p, encoding="utf-8")))
+    hdr = list(rows[0].keys())
+    extra = []
+    keep = []
+    for r in rows:
+        if r["trip_id"] in rail_rename:
+            covered = set().union(*(d for _, d in rail_rename[r["trip_id"]]))
+            rest = cdays.get(r["service_id"].split(":", 1)[-1] if r["service_id"].startswith("cisrail:") else r["service_id"], set()) - covered
+            if not rest:
+                continue
+            sid = f"rest:{r['trip_id']}"
+            r["service_id"] = sid
+            extra += [(sid, d) for d in sorted(rest)]
+        keep.append(r)
+    removed = {r["trip_id"] for r in rows} - {r["trip_id"] for r in keep}
+    with open(trips_p, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, hdr); w.writeheader(); w.writerows(keep)
+    with open(os.path.join(out, "calendar_dates.txt"), "a", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        for sid, d in extra:
+            w.writerow([sid, d, "1"] + [""] * 0)
+    if removed:
+        st = os.path.join(out, "stop_times.txt")
+        tmp = st + ".tmp"
+        with open(st, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8", newline="") as dst:
+            rd = csv.reader(src); wr = csv.writer(dst)
+            h = next(rd); wr.writerow(h); i = h.index("trip_id")
+            for row in rd:
+                if row[i] not in removed:
+                    wr.writerow(row)
+        os.replace(tmp, st)
+    log(f"rail RT split: {len(removed)} CIS trains fully replaced by regional ids, {len(extra)} rest-day entries")
+
+
+def write_feed_info(out):
+    import datetime as dt
+    days = []
+    with open(os.path.join(out, "calendar_dates.txt"), encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            days.append(r["date"])
+    if os.path.exists(os.path.join(out, "calendar.txt")):
+        with open(os.path.join(out, "calendar.txt"), encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                days += [r["start_date"], r["end_date"]]
+    with open(os.path.join(out, "feed_info.txt"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_start_date", "feed_end_date", "feed_version"])
+        w.writerow(["Stihnu (data: CIS JŘ, ROPID/Golemio, KORDIS JMK, © přispěvatelé OpenStreetMap)", "https://portal.cisjr.cz", "cs",
+                    min(days), max(days), dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%MZ")])
+
+
+if __name__ == "__main__":
+    main()

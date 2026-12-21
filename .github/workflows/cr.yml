@@ -1,0 +1,78 @@
+name: Whole Czechia
+
+on:
+  schedule:
+    - cron: "41 2 * * *"   # nightly; CIS JŘ publishes overnight
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: timetables          # shares the release with timetables.yml; never publish both at once
+  cancel-in-progress: false
+
+env:
+  TAG: timetables
+  JMK_ARCHIVE: https://github.com/gjumle/zpozdeni_mhd/releases/download/gtfs/gtfs_2026-12-12.zip
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - name: Week key for the OSM stop cache
+        id: week
+        run: echo "key=osm-$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      # Overpass is a shared service: query it at most once a week.
+      - uses: actions/cache@v4
+        with:
+          path: work/src/cz_stops.tsv
+          key: ${{ steps.week.outputs.key }}
+          restore-keys: osm-
+
+      - name: Build national GTFS (CIS JŘ + PID + IDS JMK, OSM positions)
+        env:
+          JMK_GTFS: ${{ env.JMK_ARCHIVE }}
+        run: |
+          START="$(TZ=Europe/Prague date +%F)"
+          tools/cr/build_cr.sh "$PWD/work" "$PWD/gtfs-out" "$START" 14
+          ls -la gtfs-out
+
+      - name: Timetable pack
+        run: |
+          # IDS JMK trips come from an archived build: map their ids to the live feed (api.txt pairs).
+          curl -fsSL --retry 3 -o jmk-live.zip https://kordis-jmk.cz/gtfs/gtfs.zip
+          mkdir -p jmk-live jmk-static
+          unzip -o -q jmk-live.zip -d jmk-live
+          unzip -o -q work/src/jmk.zip -d jmk-static
+          REMAP=""
+          if [ -f jmk-static/api.txt ] && [ -f jmk-live/api.txt ] && [ ! -f jmk-live/trips.txt ]; then
+            REMAP="--remap-api jmk-static/api.txt jmk-live/api.txt"
+          fi
+          java -Xmx6g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$(TZ=Europe/Prague date +%F)" $REMAP
+
+      - name: Index with the regional packs
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir -p out
+          gh release download "$TAG" -D out -p '*.ttgz'
+          cp cr.bin.gz out/cr.ttgz
+          java -jar tools/feed-builder.jar index out
+
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release upload "$TAG" out/cr.ttgz out/index.json --clobber
+
+      - name: Stop-matching report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: missing-stops
+          path: gtfs-out/missing_*.csv
+          if-no-files-found: ignore
