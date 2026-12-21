@@ -49,6 +49,24 @@ jobs:
             echo "JMK_GTFS=$JMK_ARCHIVE" >> "$GITHUB_ENV"; echo "IDS JMK: archive + remap"
           fi
 
+      # Walking network for transfers between nearby stops (Geofabrik extract, filtered to ways people walk on).
+      - uses: actions/cache@v4
+        with:
+          path: walk.osm.pbf
+          key: walk-${{ steps.week.outputs.key }}
+
+      - name: OSM walking network
+        continue-on-error: true   # without it, footpaths fall back to straight-line estimates
+        run: |
+          if [ ! -s walk.osm.pbf ]; then
+            sudo apt-get install -y -qq osmium-tool >/dev/null
+            curl -fsSL --retry 3 -o cz.osm.pbf https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf
+            osmium tags-filter cz.osm.pbf w/highway w/railway=platform w/public_transport=platform w/indoor=corridor \
+              --overwrite -o walk.tmp.pbf
+            rm -f cz.osm.pbf; mv walk.tmp.pbf walk.osm.pbf
+          fi
+          ls -la walk.osm.pbf
+
       - name: Build national GTFS (CIS JŘ + PID + IDS JMK, OSM positions)
         run: |
           START="$(TZ=Europe/Prague date +%F)"
@@ -66,7 +84,11 @@ jobs:
           if [ -f jmk-static/api.txt ] && [ -f jmk-live/api.txt ] && [ ! -f jmk-live/trips.txt ]; then
             REMAP="--remap-api jmk-static/api.txt jmk-live/api.txt"
           fi
-          java -Xmx6g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$(TZ=Europe/Prague date +%F)" $REMAP
+          OSM=""; [ -s walk.osm.pbf ] && OSM="--osm walk.osm.pbf"
+          START="$(TZ=Europe/Prague date +%F)"
+          java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$START" $REMAP $OSM \
+            || { [ -n "$OSM" ] && echo "::warning::build with OSM paths failed, retrying without" && \
+                 java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$START" $REMAP; }
 
       - name: Index with the regional packs
         env: { GH_TOKEN: "${{ github.token }}" }
