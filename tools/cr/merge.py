@@ -204,6 +204,20 @@ def main():
                "service_id": "service", "from_route_id": "route", "to_route_id": "route"}
     DEFINES = {"agency.txt": "agency_id", "stops.txt": "stop_id", "routes.txt": "route_id", "trips.txt": "trip_id"}
     extra_services = []
+    # City MHD stops of regional feeds carry no town in their name ("Hlavní nádraží" in Praha and Brno).
+    # Where such a name also exists in another feed, prepend the city, like the CIS MHD names.
+    CITY_ZONES = {"pid": ("Praha", lambda z: "P" in z.split(",")), "jmk": ("Brno", lambda z: z in ("100", "101"))}
+    names_by_feed = {f.tag: {r["stop_name"] for r in f.rows("stops.txt")} for f, _ in sources}
+    def city_name(tag, r):
+        rule = CITY_ZONES.get(tag)
+        if not rule or "," in r["stop_name"]:
+            return r["stop_name"]
+        city, in_city = rule
+        if not in_city(r.get("zone_id") or ""):
+            return r["stop_name"]
+        if any(r["stop_name"] in names for t, names in names_by_feed.items() if t != tag):
+            return f"{city}, {r['stop_name']}"
+        return r["stop_name"]
     for f, is_reg in sources:
         # ids this feed defines that an earlier feed already used get prefixed
         clash = collections.defaultdict(set)
@@ -246,6 +260,8 @@ def main():
                         orig["_rest"] = covered
                     w.writerow(fix(orig)) if name == "stop_times.txt" else w.writerow(fix(orig))
                     continue
+                if name == "stops.txt" and is_reg:
+                    r["stop_name"] = city_name(f.tag, r)
                 w.writerow(fix(r))
             if name in DEFINES:
                 for r in f.rows(name):
