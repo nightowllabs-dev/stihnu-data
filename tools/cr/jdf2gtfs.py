@@ -207,6 +207,88 @@ def load_coords(path):
     return out
 
 
+def fill_missing(trips, coords):
+    """Unplaced stops (no OSM match) get an estimated position (approx=True) so no stop is left out:
+    1. between two placed stops of a trip: linear in scheduled time;
+    2. at a trip end: continue from the last placed stop in the trip's direction, ~400 m per minute (max 15 km);
+    3. otherwise: centroid of placed stops of the same obec, then of the district."""
+    import math, statistics
+    og = collections.defaultdict(list)
+    for k, c in coords.items():
+        p = k.split("|")
+        if len(p) >= 5 and not c[2] and (p[1] or p[2]):
+            og[(p[0], p[3])].append(c)
+    ocent = {}
+    for g, v in og.items():
+        if len(v) >= 2:
+            c = (statistics.median(x[0] for x in v), statistics.median(x[1] for x in v))
+            sp = statistics.median(math.hypot((x[0] - c[0]) * 111.2, (x[1] - c[1]) * 71.7) for x in v)
+            ocent[g] = (c, max(3.0, 3 * sp))
+    import re as _re
+    byname = {}
+    for (o, d), v in sorted(ocent.items(), key=lambda x: -len(og[x[0]])):
+        byname.setdefault(_re.sub(r"\s*\[.*?\]", "", o), v)      # biggest town of that name
+    def town_centre(p):
+        return ocent.get((p[0], p[3])) or (byname.get(_re.sub(r"\s*\[.*?\]", "", p[0])) if not p[3] or p[0].endswith("]") else None)
+    for k, c in list(coords.items()):          # matcher interpolations that left their town
+        p = k.split("|")
+        oc = town_centre(p) if c[2] and len(p) >= 5 else None
+        if oc and math.hypot((c[0] - oc[0][0]) * 111.2, (c[1] - oc[0][1]) * 71.7) > oc[1]:
+            coords[k] = (oc[0][0], oc[0][1], True)
+    for _ in range(3):
+        est = collections.defaultdict(list)
+        for t in trips:
+            seq = t["seq"]
+            placed = [i for i, s in enumerate(seq) if s[0] in coords]
+            if not placed:
+                continue
+            for i, s in enumerate(seq):
+                if s[0] in coords:
+                    continue
+                prev = max((j for j in placed if j < i), default=None)
+                nxt = min((j for j in placed if j > i), default=None)
+                if prev is not None and nxt is not None:
+                    a_, b_ = coords[seq[prev][0]], coords[seq[nxt][0]]
+                    span = max(1, seq[nxt][1] - seq[prev][2])
+                    f = min(1.0, max(0.0, (s[1] - seq[prev][2]) / span)) if span > 1 else (i - prev) / (nxt - prev)
+                    est[s[0]].append((a_[0] + (b_[0] - a_[0]) * f, a_[1] + (b_[1] - a_[1]) * f, 0))
+                else:
+                    end = prev if prev is not None else nxt
+                    other = [j for j in placed if j != end]
+                    e = coords[seq[end][0]]
+                    if other:
+                        o = coords[seq[other[-1] if prev is not None else other[0]][0]]
+                        dy, dx = e[0] - o[0], (e[1] - o[1]) * 0.64
+                    else:
+                        dy, dx = 0.7, 0.7
+                    norm = math.hypot(dy, dx) or 1.0
+                    minutes = abs(s[1] - seq[end][1]) / 60
+                    km = min(15.0, max(0.5, 0.4 * minutes))
+                    est[s[0]].append((e[0] + dy / norm * km / 111.2, e[1] + dx / norm / 0.64 * km / 111.2, 1))
+        if not est:
+            break
+        for k, v in est.items():
+            inner = [x for x in v if x[2] == 0] or v      # prefer interpolation over extrapolation
+            e = (statistics.median(x[0] for x in inner), statistics.median(x[1] for x in inner))
+            p = k.split("|")
+            oc = town_centre(p) if len(p) >= 5 else None
+            if oc and math.hypot((e[0] - oc[0][0]) * 111.2, (e[1] - oc[0][1]) * 71.7) > oc[1]:
+                e = oc[0]                                 # the timetable guess left the town: use the town centre
+            coords[k] = (e[0], e[1], True)
+    # never on a trip with any placed stop: obec / district centroid
+    allkeys = {s[0] for t in trips for s in t["seq"]}
+    groups = collections.defaultdict(list)
+    for k, c in coords.items():
+        p = k.split("|")
+        if len(p) >= 5:
+            groups[("o", p[0], p[3])].append(c); groups[("d", p[3])].append(c)
+    for k in allkeys - coords.keys():
+        p = k.split("|")
+        g = groups.get(("o", p[0], p[3])) or groups.get(("d", p[3]))
+        if g:
+            coords[k] = (statistics.median(x[0] for x in g), statistics.median(x[1] for x in g), True)
+
+
 def town_names(coords):
     """MHD-style keys (stop name in the obec field) → nearest real town (from placed 'Obec|…|místo' keys within 4 km)."""
     import math
@@ -278,6 +360,10 @@ def main():
     log(f"unique trips: {len(uniq)}")
 
     coords = load_coords(a.coords)
+    if coords:
+        n0 = len(coords)
+        fill_missing(uniq, coords)
+        log(f"positions estimated from timetables: {len(coords) - n0}")
     os.makedirs(a.out, exist_ok=True)
     calls = collections.Counter(s for t in uniq for s, *_ in t["seq"])
     with open(os.path.join(a.out, "_stops_all.csv"), "w", newline="", encoding="utf-8") as f:

@@ -45,7 +45,7 @@ class Tok(str):
 
 
 def tokens(s):
-    s = unicodedata.normalize("NFKD", s.lower())
+    s = unicodedata.normalize("NFKD", s.lower().replace("ß", "ss"))
     s = "".join(c for c in s if not unicodedata.combining(c))
     out = []
     for m in re.finditer(r"[0-9a-z]+(\.?)", s):
@@ -95,7 +95,7 @@ def main():
     # ---- OSM objects (+ regional GTFS stops) → clusters by (normalized name, ~200 m) ----
     clusters = []   # [tokens, lat, lon, source_id, n, tail]; tail = name without its leading "Obec," part
     grid = collections.defaultdict(list)
-    def add(nm, lat, lon, sid):
+    def add(nm, lat, lon, sid, foreign=False):
         variants = [(nm, False)]
         if "," in nm and not a.rail:
             variants.append((nm.split(",", 1)[1], True))
@@ -103,18 +103,19 @@ def main():
             tk = tuple(tokens(text))
             if not tk:
                 continue
-            key = (tk, tail, round(lat * 200), round(lon * 130))
+            key = (tk, tail, foreign, round(lat * 200), round(lon * 130))
             for c in grid[key]:
                 if dist((lat, lon), (c[1], c[2])) < 0.2:
                     n = c[4] + 1
                     c[1] = (c[1] * c[4] + lat) / n; c[2] = (c[2] * c[4] + lon) / n; c[4] = n
                     break
             else:
-                c = [tk, lat, lon, sid, 1, tail]
+                c = [tk, lat, lon, sid, 1, tail, foreign]
                 clusters.append(c); grid[key].append(c)
     def is_rail(r):
         return r.get("railway") in ("station", "halt") or r.get("train") == "yes"
-    with open(a.osm, encoding="utf-8") as f:
+    for file_no, osm_path in enumerate(a.osm.split(",")):
+      with open(osm_path, encoding="utf-8") as f:
         for r in csv.DictReader(f, delimiter="\t"):
             if a.rail and not is_rail(r):
                 continue
@@ -122,7 +123,7 @@ def main():
                 continue
             lat, lon = float(r["@lat"]), float(r["@lon"])
             for nm in {r.get("name") or "", r.get("official_name") or "", r.get("name:cs") or ""} - {""}:
-                add(nm, lat, lon, f"{r['@type'][0]}{r['@id']}")
+                add(nm, lat, lon, f"{r['@type'][0]}{r['@id']}", file_no > 0)   # later files = abroad
     for g in a.gtfs or ():
         import zipfile, io
         z = zipfile.ZipFile(g)
@@ -163,6 +164,9 @@ def main():
         if len(p) >= 5:
             return p[0], p[1], p[2], p[3]
         return key, "", "", ""
+    def stat_of(key):
+        p = key.split("|")
+        return p[4] if len(p) >= 5 else "CZ"
     def cis_tokens(key):
         obec, cast, misto, _ = parts(key)
         if a.rail:
@@ -184,6 +188,8 @@ def main():
                     continue
                 seen.add(i)
                 ot = clusters[i][0]
+                if clusters[i][6] and stat_of(k) == "CZ":
+                    continue          # stops abroad only for foreign CIS stops
                 if clusters[i][5] and (cast or misto):
                     continue          # "Obec, místo" OSM names lose the obec only for MHD-style keys (name in obec field)
                 m = match_count(ot, ct)

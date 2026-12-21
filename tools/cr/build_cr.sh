@@ -11,6 +11,7 @@ YEAR=$(( $(date -d "$START" +%Y) + ( $(date -d "$START" +%m%d) >= 1210 ? 1 : 0 )
 
 # ---- sources ----
 [ -s "$W/src/cz_stops.tsv" ] || $PY "$HERE/fetch_osm.py" "$W/src/cz_stops.tsv"
+[ -s "$W/src/border_stops.tsv" ] || $PY "$HERE/fetch_osm.py" "$W/src/border_stops.tsv" border || true
 $PY "$HERE/fetch_czptt.py" "$YEAR" "$W/src/czptt"
 curl -fsSL --retry 3 -o "$W/src/JDF.zip" https://portal.cisjr.cz/pub/JDF/JDF.zip
 curl -fsSL --retry 3 -o "$W/src/pid.zip" https://data.pid.cz/PID_GTFS.zip
@@ -28,7 +29,8 @@ $PY "$HERE/czptt2gtfs.py" "$W/src/czptt" "$W/rail" --start "$START" --days "$DAY
 
 # ---- buses / MHD ----
 $PY "$HERE/jdf2gtfs.py" "$W/src/JDF.zip" "$W/bus" --start "$START" --days "$DAYS"
-$PY "$HERE/match_stops.py" "$W/src/cz_stops.tsv" "$W/bus" "$W/bus_coords.csv" --gtfs "$W/src/pid.zip" --gtfs "$W/src/jmk.zip"
+OSM_ALL="$W/src/cz_stops.tsv"; [ -s "$W/src/border_stops.tsv" ] && OSM_ALL="$OSM_ALL,$W/src/border_stops.tsv"
+$PY "$HERE/match_stops.py" "$OSM_ALL" "$W/bus" "$W/bus_coords.csv" --gtfs "$W/src/pid.zip" --gtfs "$W/src/jmk.zip"
 $PY "$HERE/jdf2gtfs.py" "$W/src/JDF.zip" "$W/bus" --start "$START" --days "$DAYS" --coords "$W/bus_coords.csv"
 
 # ---- merge ----
