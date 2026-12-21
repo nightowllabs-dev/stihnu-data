@@ -279,6 +279,7 @@ def main():
         fh.close()
     if rail_rename:
         subtract_inherited_days(a.out, rail, rail_rename, log)
+    disambiguate_districts(a.out, log)
     write_feed_info(a.out)
     log("done")
 
@@ -319,6 +320,52 @@ def subtract_inherited_days(out, rail, rail_rename, log):
                     wr.writerow(row)
         os.replace(tmp, st)
     log(f"rail RT split: {len(removed)} CIS trains fully replaced by regional ids, {len(extra)} rest-day entries")
+
+
+def disambiguate_districts(out, log, far_km=5.0):
+    """Same stop name in different places (villages: Drnovice, Říčany …) → "Drnovice [BO]" like IDOS.
+    District codes come from CIS stops (stihnu_district); other stops take the nearest CIS stop's within 3 km."""
+    path = os.path.join(out, "stops.txt")
+    with open(path, encoding="utf-8", newline="") as f:
+        rd = csv.DictReader(f); hdr = rd.fieldnames; rows = list(rd)
+    if "stihnu_district" not in hdr:
+        return
+    grid = collections.defaultdict(list)
+    for r in rows:
+        if r.get("stihnu_district") and r.get("stop_lat"):
+            lat, lon = float(r["stop_lat"]), float(r["stop_lon"])
+            grid[(int(lat * 40), int(lon * 26))].append((lat, lon, r["stihnu_district"]))
+    def district(r):
+        if r.get("stihnu_district"):
+            return r["stihnu_district"]
+        lat, lon = float(r["stop_lat"]), float(r["stop_lon"])
+        best = None
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for y, x, d in grid.get((int(lat * 40) + dy, int(lon * 26) + dx), ()):
+                    km = math.hypot((y - lat) * 111.2, (x - lon) * 71.7)
+                    if km < 3 and (best is None or km < best[0]):
+                        best = (km, d)
+        return best[1] if best else ""
+    by = collections.defaultdict(list)
+    for r in rows:
+        if r.get("stop_lat") and "[" not in r["stop_name"]:
+            by[r["stop_name"]].append(r)
+    renamed = 0; names = 0
+    for name, rs in by.items():
+        pts = [(float(r["stop_lat"]), float(r["stop_lon"])) for r in rs]
+        if max(math.hypot((p[0] - pts[0][0]) * 111.2, (p[1] - pts[0][1]) * 71.7) for p in pts) < far_km:
+            continue
+        ds = [district(r) for r in rs]
+        if len(set(d for d in ds if d)) < 2:
+            continue
+        names += 1
+        for r, d in zip(rs, ds):
+            if d:
+                r["stop_name"] = f"{name} [{d}]"; renamed += 1
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, hdr); w.writeheader(); w.writerows(rows)
+    log(f"district suffixes: {names} names, {renamed} stops")
 
 
 def write_feed_info(out):

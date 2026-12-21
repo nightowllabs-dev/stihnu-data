@@ -325,9 +325,10 @@ def main():
     for k in sorted(used):
         nm = f"{towns[k]}, {stop_name(k)}" if k in towns else stop_name(k)
         lat, lon = f"{coords[k][0]:.6f}", f"{coords[k][1]:.6f}"
-        srows.append(["P" + stop_id(k), nm, lat, lon, 1, "", int(coords[k][2])])
-        srows.append([stop_id(k), nm, lat, lon, 0, "P" + stop_id(k), int(coords[k][2])])
-    w("stops.txt", ["stop_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station", "stihnu_approx_position"], srows)
+        okres = k.split("|")[3]
+        srows.append(["P" + stop_id(k), nm, lat, lon, 1, "", int(coords[k][2]), okres])
+        srows.append([stop_id(k), nm, lat, lon, 0, "P" + stop_id(k), int(coords[k][2]), okres])
+    w("stops.txt", ["stop_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station", "stihnu_approx_position", "stihnu_district"], srows)
     def short(line):
         # CIS line numbers are 6 digits; city MHD (typ A) is known by its local number (895010 → "10" in Olomouc)
         num = line["num"]
