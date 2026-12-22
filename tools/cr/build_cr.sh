@@ -37,6 +37,9 @@ $PY "$HERE/jdf2gtfs.py" "$W/src/JDF.zip" "$W/bus" --start "$START" --days "$DAYS
 API=""; [ -s "$W/src/jmkapi/api.txt" ] && API=":$W/src/jmkapi/api.txt"
 rm -rf "$W/cr"
 $PY "$HERE/merge.py" "$W/cr" --regional "jmk=$W/src/jmk.zip$API" --regional "pid=$W/src/pid.zip" --rail "$W/rail" --bus "$W/bus"
+# Tariff zones for the fare estimate. Not worth failing the nightly build: without them the app shows no prices.
+JMKAPI=""; [ -s "$W/src/jmkapi/api.txt" ] && JMKAPI="--jmk-api $W/src/jmkapi/api.txt"
+$PY "$HERE/fare_zones.py" "$W/cr" --pid "$W/src/pid.zip" --jmk "$W/src/jmk.zip" $JMKAPI || echo "::warning::fare zones failed, pack without prices"
 (cd "$W/cr" && rm -f "$OUT/cr-gtfs.zip" && zip -q -9 "$OUT/cr-gtfs.zip" *.txt)
 cp "$W/bus/_missing_stops.csv" "$OUT/missing_bus_stops.csv"; cp "$W/rail/_missing_stops.csv" "$OUT/missing_rail_stops.csv"
 echo "→ $OUT/cr-gtfs.zip"
