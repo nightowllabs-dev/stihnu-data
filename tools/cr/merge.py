@@ -269,12 +269,14 @@ def main():
                         rest = service_days(rail).get(orig["service_id"], set()) if False else None
                         orig["_rest"] = covered
                     cis_id = orig["trip_id"]
-                    fix(orig)["trip_id"] = with_aliases(cis_id, orig["trip_id"])
+                    fix(orig)
+                    orig["trip_id"] = with_aliases(cis_id, orig["trip_id"])
                     w.writerow(orig)
                     continue
                 if f is rail and r.get("trip_id") in rail_alias and name in ("trips.txt", "stop_times.txt"):
                     cis_id = r["trip_id"]
-                    fix(r)["trip_id"] = with_aliases(cis_id, r["trip_id"])
+                    fix(r)
+                    r["trip_id"] = with_aliases(cis_id, r["trip_id"])
                     w.writerow(r)
                     continue
                 if name == "stops.txt" and is_reg:
