@@ -1,18 +1,35 @@
 #!/usr/bin/env python3
-"""Delay archive for Stihnu: polls GTFS-RT feeds and folds observed delays into histograms.
+"""Delay archive for Stihnu: polls GTFS-RT feeds, archives every trip of the day and folds delays into histograms.
 
 Stdlib only.
 
   collect.py sched <region> <gtfs.zip> <out.pkl.gz>
-      Build the schedule lookup (trip -> route, stops with scheduled departure and position) from a static feed.
-  collect.py poll <region> <sched.pkl.gz> <hist.bin.gz> [--state state.json]
-      Fetch the region's realtime feed once and add the new observations to hist.bin.gz.
+      Build the schedule lookup (trip -> route, stops with scheduled times and position) from a static feed.
+  collect.py loop <outdir> --sched-dir <dir> --minutes M [--every MIN] [--publish CMD]
+      Poll all regions for M minutes. Every MIN (20) minutes, at the end and on SIGTERM/SIGINT write a
+      checkpoint: <outdir>/raw/*.csv.gz, *.dlgz, state.json, delays.json; then run the shell command CMD.
+      Restarting with the same (or re-downloaded) outdir continues where the last checkpoint ended.
   collect.py index <dir>
       Write <dir>/delays.json (sizes, hashes, counts) for the app.
-  collect.py dump <hist.bin.gz>
-      Print a summary of a histogram file.
+  collect.py stats <region> <rawdir> <out.dl2>
+      Build the v2 statistics from the raw files of the last 56 complete service days.
+  collect.py index2 <dir>
+      Write <dir>/delays2.json (index of the *.dl2 files).
+  collect.py dump <hist.dlgz>
+      Print a summary of a v1 histogram.
 
-Histogram file format (gzip of the bytes below; all integers unsigned LEB128 varints, "zz" = zigzag):
+Raw daily archive raw/<region>-<YYYYMMDD>.csv.gz (service day; CSV with header, one row per trip seen that day):
+  trip_id, route   GTFS trip_id and route_short_name
+  status           ok | cancelled (stops of a cancelled trip keep what was observed before the cancellation)
+  stops            all stops of the trip joined by ";", each "station,schedArr,schedDep,arrDelay,depDelay[,c]":
+                   times in seconds from the service day's midnight (noon - 12 h), delays in seconds, empty = not
+                   observed, c = carried: the trip left the feed first and this is its last prediction
+  seen             unix time of the last feed containing the trip
+  folded           unix time of the checkpoint that added the trip to the v1 histogram, 0 = not yet
+  pending          predictions of stops not passed yet, "index:arrDelay:depDelay" joined by ";" (running trips only)
+A static feed change can reuse a trip_id for another trip; both then have a row of their own.
+
+v1 histogram *.dlgz (gzip of the bytes below; all integers unsigned LEB128 varints, "zz" = zigzag):
   magic "STDL", u8 version = 1
   varint since (unix s, first observation), varint updated (unix s)
   varint nEdges, then nEdges zz edges in seconds (bin i = [edge[i-1], edge[i]), first/last bins open)
@@ -23,9 +40,23 @@ Histogram file format (gzip of the bytes below; all integers unsigned LEB128 var
           u8 slot = dayType * 24 + hour   (dayType 0 workday, 1 Saturday, 2 Sunday/holiday;
                                             hour = scheduled departure hour, local time)
           u8 nonzero bins k, then k times (u8 bin index, varint count)
-  Delays are departure delays in seconds (praha: reported by the feed at each passed stop;
-  jmk: estimated from vehicle positions, see obs_jmk).
+  Delays are departure delays (arrival if there is none). A trip is added once, when it is over; "updated" is the
+  checkpoint time, so a row with folded > updated belongs to a histogram that was never published and is added again.
+
+v2 statistics *.dl2 (gzip; varints as above):
+  magic "STDL", u8 version = 2, varint since, updated (unix s), firstDay, lastDay (yyyymmdd), calendarDays
+  varint nEdges, zz edges; varint nRoutes, strings; varint nStations, strings
+  varint nGroups, each: varint route, station, next (index + 1 of the trip's next station, 0 = last stop), nCells,
+      each cell: u8 slot = dayType * 8 + band, varint days with an observation, arrival hist, departure hist
+      hist = u8 k, then k times (u8 bin, varint count)
+  varint nRouteStats, each: varint route, u8 dayType, varint days, tripsSeen, tripsCancelled
+  dayType 3 = workday in a quiet school-holiday period; band = BANDS index of the scheduled departure (last stop:
+  arrival). There is no arrival at a trip's first stop and no departure from its last one.
+
+Delays come from the feed (praha) or are estimated from vehicle positions (jmk, see Jmk).
 """
+import array
+import bisect
 import csv
 import datetime as dt
 import gzip
@@ -35,8 +66,11 @@ import json
 import os
 import pickle
 import random
+import signal
 import struct
+import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -51,10 +85,26 @@ FEEDS = {
 EDGES = [-120, -60, -30, 0, 30, 60, 90, 120, 180, 240, 300, 420, 600, 900, 1800]
 NBINS = len(EDGES) + 1
 HALF_LIFE_DAYS = 42     # counts decay daily so old timetables fade and the file stays < 5 MB
-MAX_WINDOW = 3600       # praha: look back at most this far for stop passages since the last poll
-MAX_VP_AGE = 180        # jmk: ignore vehicle positions older than this
 MAX_ABS_DELAY = 3 * 3600
-# jmk: outside this range the vehicle is almost always logged into the wrong trip
+POLL_S = {"praha": 150, "jmk": 60}
+CARRY_MAX = 600         # a vanished trip's predictions are trusted at most this long after it was last seen
+DONE_AFTER = 1800       # a trip missing this long is over: add it to the v1 histogram
+KEEP_DAYS = 2           # service days kept open (today and yesterday)
+
+# v2 statistics
+EDGES2 = [-120, -60, -30, 0, 30, 60, 90, 120, 150, 180, 240, 300, 360, 420, 480, 600, 900, 1200, 1800]
+NBINS2 = len(EDGES2) + 1
+BANDS = [0, 5, 7, 9, 13, 15, 18, 21]    # first hour of each band
+STATS_DAYS = 56
+
+# jmk position estimates
+MAX_VP_AGE = 180        # ignore vehicle positions older than this
+MAX_VP_GAP = 180        # two positions further apart in time are not interpolated
+AT_STOP_M = 40          # closer than this to a stop = standing at it
+TERMINAL_M = 200        # a vehicle that switched trips this close to the old trip's last stop has finished it
+MAX_NEXT_M = 50000      # further from its next stop the position is a dummy (e.g. latitude 47.0)
+CRUISE_MS = 8           # assumed speed between a stop and the nearest position fix
+# outside this range the vehicle is almost always logged into the wrong trip
 JMK_DELAY_RANGE = (-300, 3600)
 MAGIC = b"STDL"
 
@@ -91,6 +141,8 @@ def pb_fields(b):
             i += 4
         else:
             raise ValueError(f"wire type {t}")
+        if i > n:
+            raise ValueError("truncated message")
         yield f, v
 
 
@@ -136,6 +188,13 @@ def day_type(d):
     return 1 if d.weekday() == 5 else 0
 
 
+def day_type2(d):
+    """v2: workdays in the quiet school-holiday periods (23 Dec - 2 Jan, July, August) are a type of their own."""
+    md = (d.month, d.day)
+    quiet = md >= (12, 23) or md <= (1, 2) or d.month in (7, 8)
+    return day_type(d) or (3 if quiet else 0)
+
+
 def service_midnight(d):
     """GTFS times count from noon minus 12 h of the service day (matters on DST days)."""
     noon = dt.datetime(d.year, d.month, d.day, 12, tzinfo=TZ)
@@ -171,7 +230,7 @@ def build_sched(region, zpath, out):
     coords = {}
     for r in _csv(zf, "stops.txt"):
         try:
-            coords[r["stop_id"]] = (float(r["stop_lat"]), float(r["stop_lon"]))
+            coords[r["stop_id"]] = (station_of(r["stop_id"]), float(r["stop_lat"]), float(r["stop_lon"]))
         except (KeyError, ValueError):
             pass
     short = {r["route_id"]: r["route_short_name"] for r in _csv(zf, "routes.txt")}
@@ -198,15 +257,15 @@ def build_sched(region, zpath, out):
         tid = r["trip_id"]
         if tid not in trip_route:
             continue
-        dep = r["departure_time"] or r["arrival_time"]
+        arr, dep = r["arrival_time"] or r["departure_time"], r["departure_time"] or r["arrival_time"]
         if not dep:
             continue
-        c = coords.get(r["stop_id"], (None, None))
-        stops.setdefault(tid, []).append((int(r["stop_sequence"]), station_of(r["stop_id"]), hms(dep), c[0], c[1]))
+        c = coords.get(r["stop_id"]) or (station_of(r["stop_id"]), None, None)
+        stops.setdefault(tid, []).append((int(r["stop_sequence"]), c, hms(arr), hms(dep)))
     trips = {}
     for tid, lst in stops.items():
-        lst.sort()
-        trips[tid] = (trip_route[tid], lst)
+        lst.sort(key=lambda x: x[0])
+        trips[tid] = (trip_route[tid], lst)     # lst: (stop_sequence, (station, lat, lon), arr, dep)
     with gzip.open(out, "wb", compresslevel=6) as f:
         pickle.dump({"region": region, "built": int(time.time()), "trips": trips}, f, protocol=pickle.HIGHEST_PROTOCOL)
     print(f"{region}: {len(trips)} trips -> {out}")
@@ -240,14 +299,18 @@ def unzz(v):
 
 
 def bin_of(delay):
-    lo, hi = 0, len(EDGES)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if delay < EDGES[mid]:
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
+    return bisect.bisect_right(EDGES, delay)
+
+
+def write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def write_json(path, obj, **kw):
+    write_atomic(path, json.dumps(obj, **kw).encode())
 
 
 def load_hist(path):
@@ -330,139 +393,576 @@ def save_hist(path, cells, meta):
             for j, c in nz:
                 out.append(j)
                 _w_varint(out, c)
-    tmp = path + ".tmp"
-    with gzip.open(tmp, "wb", compresslevel=9) as f:
-        f.write(out)
-    os.replace(tmp, path)
+    write_atomic(path, gzip.compress(bytes(out), 9, mtime=0))
 
 
-# ---------------------------------------------------------------- observations
+# ---------------------------------------------------------------- trips of a service day
 
-def obs_praha(raw, trips, state):
-    """TripUpdates: every stop carries a delay; stops whose scheduled departure + delay fell into
-    (last poll, feed time] were passed since the previous poll and are counted once."""
-    now, ents = feed_entities(raw)
-    last = state.get("last", 0)
-    lo = max(last, now - MAX_WINDOW)
-    out, unknown = [], 0
-    for e in ents:
-        tu = pb_dict(e).get(3)
-        if tu is None:
-            continue
-        trip, stus = None, []
-        for f, v in pb_fields(tu):
-            if f == 1:
-                trip = pb_dict(v)
-            elif f == 2:
-                stus.append(v)
-        if not trip or 1 not in trip:
-            continue
-        if trip.get(4, 0) not in (0, 1):   # CANCELED / ADDED etc.
-            continue
-        sched = trips.get(trip[1].decode())
-        if sched is None:
-            unknown += 1
-            continue
-        route, stops = sched
-        try:
-            sd = dt.datetime.strptime(trip[3].decode(), "%Y%m%d").date()
-        except (KeyError, ValueError):
-            continue
-        base, dtype = service_midnight(sd), day_type(sd)
-        by_seq = {s[0]: s for s in stops}
-        for st in stus:
-            d = pb_dict(st)
-            ev = d.get(3) or d.get(2)
-            if ev is None or 1 not in d:
+RAW_HEADER = ["trip_id", "route", "status", "stops", "seen", "folded", "pending"]
+
+
+def _num(v):
+    return "" if v is None else str(v)
+
+
+def _opt(s):
+    return int(s) if s else None
+
+
+class Trip:
+    """One trip of one service day. arr/dep: delays of passed stops (None = not observed), parr/pdep: latest
+    predictions of the others, carried: stops booked from a prediction after the trip had left the feed."""
+    __slots__ = ("tid", "route", "base", "stops", "arr", "dep", "parr", "pdep", "carried", "cancelled", "seen",
+                 "folded", "sched", "owner")
+
+    def __init__(self, tid, route, base, stops):
+        n = len(stops)
+        self.tid, self.route, self.base, self.stops = tid, route, base, stops    # stops: (station, arr, dep)
+        self.arr, self.dep, self.parr, self.pdep = [None] * n, [None] * n, [None] * n, [None] * n
+        self.carried = set()
+        self.cancelled = False
+        self.seen = self.folded = 0
+        self.sched = self.owner = None
+
+    def report(self, i, arr, dep, now):
+        """The feed's current delays at stop i: booked if the event is over, otherwise kept as a prediction."""
+        _, sa, sd = self.stops[i]
+        past = arr is not None and self.base + sa + arr <= now
+        self.arr[i], self.parr[i] = (arr, None) if past else (None, arr)
+        past = dep is not None and self.base + sd + dep <= now
+        self.dep[i], self.pdep[i] = (dep, None) if past else (None, dep)
+        self.carried.discard(i)
+
+    def predict(self, i, arr, dep):
+        """Stop i has not been passed whatever was booked before (a carried value, a wrong match)."""
+        self.arr[i] = self.dep[i] = None
+        self.parr[i], self.pdep[i] = arr, dep
+        self.carried.discard(i)
+
+    def vanish(self, now):
+        """The trip is missing from the feed: book what its last predictions put before now, forget the rest.
+        A trip that returns reports or predicts all its remaining stops again, which undoes this."""
+        limit = min(now, self.seen + CARRY_MAX)
+        for i, (_, sa, sd) in enumerate(self.stops):
+            for sched, pred, booked in ((sa, self.parr, self.arr), (sd, self.pdep, self.dep)):
+                if pred[i] is not None:
+                    if self.base + sched + pred[i] <= limit:
+                        booked[i] = pred[i]
+                        self.carried.add(i)
+                    pred[i] = None
+
+    def predicted(self):
+        return any(v is not None for v in self.parr) or any(v is not None for v in self.pdep)
+
+    def observed(self):
+        return any(v is not None for v in self.arr) or any(v is not None for v in self.dep)
+
+    def row(self):
+        stops = ";".join(
+            f"{s},{a},{d},{_num(da)},{_num(dd)}" + (",c" if i in self.carried else "")
+            for i, ((s, a, d), da, dd) in enumerate(zip(self.stops, self.arr, self.dep)))
+        pending = ";".join(f"{i}:{_num(a)}:{_num(d)}" for i, (a, d) in enumerate(zip(self.parr, self.pdep))
+                           if a is not None or d is not None)
+        return [self.tid, self.route, "cancelled" if self.cancelled else "ok", stops, str(self.seen),
+                str(self.folded), pending]
+
+    @classmethod
+    def from_row(cls, r, base):
+        items = [x.split(",") for x in r[3].split(";")]
+        t = cls(r[0], r[1], base, [(x[0], int(x[1]), int(x[2])) for x in items])
+        t.arr, t.dep = [_opt(x[3]) for x in items], [_opt(x[4]) for x in items]
+        t.carried = {i for i, x in enumerate(items) if len(x) > 5}
+        t.cancelled, t.seen, t.folded = r[2] == "cancelled", int(r[4]), int(r[5])
+        for p in filter(None, r[6].split(";")):
+            i, a, d = p.split(":")
+            t.parr[int(i)], t.pdep[int(i)] = _opt(a), _opt(d)
+        return t
+
+
+def raw_name(region, day):
+    return f"{region}-{day:%Y%m%d}.csv.gz"
+
+
+def read_raw(path):
+    csv.field_size_limit(1 << 24)
+    with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
+        rd = csv.reader(f)
+        if next(rd, None) != RAW_HEADER:
+            raise ValueError(f"{path}: not a raw delay archive")
+        yield from rd
+
+
+class Day:
+    """All trips of a service day: running ones as Trip, finished (= folded) ones as their CSV row."""
+
+    def __init__(self, date, by_schedule):
+        self.date, self.base = date, service_midnight(date)
+        self.live, self.rows = {}, {}
+        self.dirty = False
+        self.by_schedule = {} if by_schedule else None
+
+    def _free_key(self, tid):
+        k, n = tid, 0
+        while k in self.live or k in self.rows:
+            n += 1
+            k = f"{tid}\n{n}"
+        return k
+
+    def _add(self, t):
+        k = self._free_key(t.tid)
+        self.live[k] = t
+        if self.by_schedule is not None:
+            self.by_schedule[t.route, tuple(t.stops)] = k
+        return t
+
+    def load(self, path, updated):
+        for r in read_raw(path):
+            t = Trip.from_row(r, self.base)
+            if t.folded > updated:      # that histogram never got published
+                t.folded = 0
+            self._add(t)
+            if t.folded:
+                self._freeze(next(reversed(self.live)))
+
+    def _freeze(self, k):
+        self.rows[k] = self.live.pop(k).row()
+
+    def _thaw(self, k):
+        if k in self.rows:
+            self.live[k] = Trip.from_row(self.rows.pop(k), self.base)
+        return self.live.get(k)
+
+    def find(self, tid, route, sched, create=True):
+        """The record of a trip of the current static feed. by_schedule: trips with the same line and times are one
+        (coupled vehicles; trip_ids renumbered by a new static feed)."""
+        t = self.live.get(tid)
+        if t is not None and t.sched is sched:
+            return t
+        stops = [(s[1][0], s[2], s[3]) for s in sched]
+        if self.by_schedule is not None:
+            k = self.by_schedule.get((route, tuple(stops)))
+            t = self._thaw(k) if k is not None else None
+        else:
+            k, n = tid, 0
+            while (t := self._thaw(k)) is not None and t.stops != stops:
+                if not t.folded:        # rescheduled while running: the feed reports its passed stops again
+                    del self.live[k]
+                    t = None
+                    break
+                n += 1
+                k = f"{tid}\n{n}"
+        if t is None:
+            if not create:
+                return None
+            t = self._add(Trip(tid, route, self.base, stops))
+        t.sched = sched
+        return t
+
+    def finish(self, is_over, stamp):
+        """Close the trips that are over; returns those not added to the v1 histogram before."""
+        new = []
+        for k, t in list(self.live.items()):
+            if not is_over(t):
                 continue
-            evd = pb_dict(ev)
-            if 1 not in evd:
+            t.vanish(t.seen)
+            if not t.observed() and not t.cancelled:
+                del self.live[k]        # announced but never tracked
+                if self.by_schedule is not None:
+                    del self.by_schedule[t.route, tuple(t.stops)]
                 continue
-            delay = s64(evd[1])
-            s = by_seq.get(d[1])
-            if s is None or abs(delay) > MAX_ABS_DELAY:
+            if not t.folded:
+                t.folded = stamp
+                new.append(t)
+            self._freeze(k)
+        return new
+
+    def save(self, path):
+        rows = list(self.rows.values()) + [t.row() for t in self.live.values()]
+        rows.sort()
+        buf = io.StringIO(newline="")
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(RAW_HEADER)
+        w.writerows(rows)
+        write_atomic(path, gzip.compress(buf.getvalue().encode(), 9, mtime=0))
+        self.dirty = False
+
+
+# ---------------------------------------------------------------- regions
+
+class Region:
+    """Feed-independent part: open service days, resuming, checkpoints. Subclasses implement
+    parse(raw) -> (feed time, messages) without side effects and update(messages, now) -> unknown trips."""
+    by_schedule = False
+
+    def __init__(self, name, trips, outdir, state, clock):
+        self.name, self.trips, self.outdir, self.state = name, trips, outdir, state
+        self.lock = threading.Lock()
+        self.hist_path = os.path.join(outdir, f"{name}.dlgz")
+        if state.get("observations") and not os.path.exists(self.hist_path):
+            raise SystemExit(f"{name}: state.json knows a histogram but {self.hist_path} is missing")
+        self.cells, self.meta = load_hist(self.hist_path)
+        # Up to here passages were counted poll by poll by an older version: do not add them again.
+        state.pop("seen", None)
+        state.setdefault("foldFrom", state.get("last", 0))
+        self.last, self.count = self.meta["updated"], 0
+        self.days = {}
+        today = dt.datetime.fromtimestamp(clock, TZ).date()
+        for n in range(KEEP_DAYS, -1, -1):      # one more day than needed: it may hold trips not folded yet
+            d = today - dt.timedelta(days=n)
+            path = self.raw_path(d)
+            if os.path.exists(path):
+                self.day(d).load(path, self.meta["updated"])
+
+    def raw_path(self, d):
+        return os.path.join(self.outdir, "raw", raw_name(self.name, d))
+
+    def day(self, d):
+        if d not in self.days:
+            self.days[d] = Day(d, self.by_schedule)
+        return self.days[d]
+
+    def today(self):
+        return dt.datetime.fromtimestamp(self.last, TZ).date()
+
+    def ingest(self, raw, clock=None):
+        now, msgs = self.parse(raw)
+        if not now or clock is not None and abs(clock - now) > 3600:
+            raise ValueError(f"feed time {now} is off")
+        if now <= self.last:
+            return
+        if len(msgs) < self.count // 2 and self.count > 50 and now - self.last < 900:
+            raise ValueError(f"only {len(msgs)} trips after {self.count}, feed ignored")
+        with self.lock:
+            self.last, self.count = now, len(msgs)
+            unknown = self.update(msgs, now)
+            live = 0
+            for day in self.days.values():
+                for t in day.live.values():
+                    live += t.seen == now
+                    if t.seen < now and t.predicted():
+                        t.vanish(now)
+                day.dirty = day.dirty or bool(day.live)
+        return live, unknown
+
+    def checkpoint(self):
+        """Fold finished trips and write everything. Raw files go first (here and when publishing), see "folded"."""
+        with self.lock:
+            if self.last <= self.meta["updated"]:
+                return False
+            today, oldest = self.today(), self.today() - dt.timedelta(days=KEEP_DAYS - 1)
+            if self.meta["updated"]:
+                prev = dt.datetime.fromtimestamp(self.meta["updated"], TZ).date()
+                decay(self.cells, {"decayDay": prev.isoformat()}, today)
+            n = 0
+            for d, day in sorted(self.days.items()):
+                for t in day.finish(lambda t: d < oldest or self.last - t.seen >= DONE_AFTER, self.last):
+                    n += self.fold(t, day_type(d))
+                if day.dirty:
+                    os.makedirs(os.path.dirname(self.raw_path(d)), exist_ok=True)
+                    day.save(self.raw_path(d))
+                if d < oldest:
+                    del self.days[d]
+            if n:
+                self.meta["since"] = self.meta["since"] or self.last
+            self.meta["updated"] = self.last
+            save_hist(self.hist_path, self.cells, self.meta)
+            self.state.update(last=self.last, decayDay=today.isoformat(),
+                              observations=self.state.get("observations", 0) + n)
+        print(f"{self.name}: checkpoint, +{n} obs, {len(self.cells)} cells", flush=True)
+        return True
+
+    def fold(self, t, dtype):
+        n = 0
+        for (stn, sa, sd), arr, dep in zip(t.stops, t.arr, t.dep):
+            sched, delay = (sd, dep) if dep is not None else (sa, arr)
+            if delay is None or t.base + sched + delay <= self.state["foldFrom"]:
                 continue
-            t = base + s[2] + delay
-            if lo < t <= now:
-                out.append((route, s[1], dtype * 24 + (s[2] // 3600) % 24, delay))
-    return now, out, unknown
+            k = (t.route, stn, dtype * 24 + (sd // 3600) % 24)
+            h = self.cells.get(k)
+            if h is None:
+                h = self.cells[k] = [0] * NBINS
+            h[bin_of(delay)] += 1
+            n += 1
+        return n
 
 
-def _dist2(a, b):
-    """Squared equirectangular distance; only ratios are used."""
-    k = 0.65  # cos(49.5 deg)
-    return ((a[0] - b[0]) ** 2) + ((a[1] - b[1]) * k) ** 2
+BAD_MESSAGE = (IndexError, KeyError, ValueError, TypeError, AttributeError, struct.error)
 
 
-def obs_jmk(raw, trips, state):
-    """VehiclePositions only, so delays are estimated from where the vehicle is:
-    STOPPED_AT stop X       -> delay(X) = position time - scheduled departure(X)
-    IN_TRANSIT_TO stop X    -> the vehicle left P (the stop before X); its scheduled time at the
-                               current position is interpolated between P and X by distance and the
-                               difference is booked as delay(P).
-    Delays outside JMK_DELAY_RANGE are dropped. Each scheduled stop event is booked once (state["seen"] holds the previous poll's keys). The origin is never
-    booked: vehicles report the next trip (stopped at or in transit from the origin) while on layover."""
-    now, ents = feed_entities(raw)
-    prev = set(state.get("seen", []))
-    seen, out, unknown = set(), [], 0
-    for e in ents:
-        vp = pb_dict(e).get(4)
-        if vp is None:
-            continue
-        vp = pb_dict(vp)
-        status = vp.get(4, 2)
-        if status not in (1, 2) or 1 not in vp or 7 not in vp:
-            continue
-        ts = vp.get(5, now)
-        if now - ts > MAX_VP_AGE:
-            continue
-        tid = pb_dict(vp[1]).get(1, b"").decode()
-        sched = trips.get(tid)
-        if sched is None:
-            unknown += 1
-            continue
-        route, stops = sched
-        stn = station_of(vp[7].decode())
-        pos = None
-        if 2 in vp:
-            pd = pb_dict(vp[2])
-            if 1 in pd and 2 in pd:
-                pos = (struct.unpack("<f", pd[1])[0], struct.unpack("<f", pd[2])[0])
-        today = dt.datetime.fromtimestamp(ts, TZ).date()
-        best = None
-        for sd in (today, today - dt.timedelta(days=1)):
-            base = service_midnight(sd)
-            for idx, s in enumerate(stops):
-                if s[1] != stn or idx == 0:
+class Praha(Region):
+    """TripUpdates: a running trip carries arrival and departure delays of all its stops, passed and future ones.
+    It disappears as soon as it is finished. Until its vehicle is tracked every delay is exactly 0."""
+
+    def parse(self, raw):
+        now, ents = feed_entities(raw)
+        out = []
+        for e in ents:
+            try:
+                tu = pb_dict(e).get(3)
+                if tu is None:
                     continue
-                if status == 1:
-                    at, booked = s[2], s
-                elif idx == 1:
-                    continue   # "in transit" from the origin is also reported while waiting there
+                trip, stus = {}, []
+                for f, v in pb_fields(tu):
+                    if f == 1:
+                        trip = pb_dict(v)
+                    elif f == 2:
+                        st = pb_dict(v)
+                        if st.get(5, 0) == 0 and 1 in st:      # not SKIPPED / NO_DATA
+                            # Trains name a platform the static feed does not have: U474V4 = U474Z301.
+                            stus.append((st[1], station_of(st.get(4, b"").decode().replace("V", "Z")),
+                                         self._delay(st.get(2)), self._delay(st.get(3))))
+                if trip.get(4, 0) in (0, 1, 3):
+                    out.append((trip[1].decode(), dt.datetime.strptime(trip[3].decode(), "%Y%m%d").date(),
+                                trip.get(4, 0) == 3, stus))
+            except BAD_MESSAGE:
+                continue
+        return now, out
+
+    @staticmethod
+    def _delay(ev):
+        v = pb_dict(ev).get(1) if ev is not None else None
+        v = None if v is None else s64(v)
+        return v if v is not None and abs(v) <= MAX_ABS_DELAY else None
+
+    def update(self, msgs, now):
+        unknown = 0
+        today = self.today()
+        for tid, sd, cancelled, stus in msgs:
+            entry = self.trips.get(tid)
+            if entry is None:
+                unknown += 1
+                continue
+            if not 0 <= (today - sd).days < KEEP_DAYS:     # only days loaded at the start
+                continue
+            route, sched = entry
+            tracked = any(a or d for _, _, a, d in stus)
+            t = self.day(sd).find(tid, route, sched, create=tracked or cancelled)
+            if t is None:
+                continue
+            t.seen, t.cancelled = now, cancelled
+            if cancelled:
+                for i in range(len(t.stops)):
+                    t.parr[i] = t.pdep[i] = None
+            elif tracked or t.predicted() or t.observed():
+                at = {s[0]: i for i, s in enumerate(sched)}
+                for seq, stn, arr, dep in stus:
+                    i = at.get(seq)
+                    if i is not None and stn in ("", t.stops[i][0]):
+                        t.report(i, arr, dep, now)
+        return unknown
+
+
+def _metres(a, b):
+    """Equirectangular distance around 49.5 N."""
+    return 111320 * (((a[0] - b[0]) ** 2) + ((a[1] - b[1]) * 0.65) ** 2) ** 0.5
+
+
+class Jmk(Region):
+    """VehiclePositions only, so passages are estimated. A vehicle reports its next stop X and switches to the
+    following one on arrival, so while it stands at a stop it is already "in transit" to the next.
+
+    Two consecutive fixes at most MAX_VP_GAP apart bound every passage between them. The time is split along the path
+    fix -> passed stops -> fix by distance; if the vehicle stood (< AT_STOP_M) at the start or end of the path, the
+    time not needed at CRUISE_MS is taken as standing there. Arrival and departure differ only at stops where the
+    vehicle was seen standing.
+
+    First fix of a trip: the scheduled time at the position is interpolated between the previous stop P and X by
+    distance and the difference is booked as the delay at P, unless the vehicle stands there or P is the origin
+    (vehicles report the next trip while on layover). Origin departures are booked only when a vehicle seen standing
+    there leaves; the last such departure counts.
+
+    A vehicle that switched trips near the last stop of the old one has arrived there; otherwise the last delay is
+    carried to the remaining stops like a prediction (Trip.vanish). Delays outside JMK_DELAY_RANGE are dropped,
+    fixes older than MAX_VP_AGE ignored. Coupled vehicles run trips of the same schedule: one record, first vehicle
+    counts. There is no information about cancelled trips."""
+    by_schedule = True
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.tracks = {}    # vehicle -> (trip record, trip_id, next stop index, standing, fix time, position)
+
+    def parse(self, raw):
+        now, ents = feed_entities(raw)
+        out = []
+        for e in ents:
+            try:
+                e = pb_dict(e)
+                if 4 not in e:
+                    continue
+                vp = pb_dict(e[4])
+                pos = pb_dict(vp[2])
+                ts = vp.get(5, now)
+                if now - ts > MAX_VP_AGE or ts > now + 60 or vp.get(4, 2) not in (1, 2):
+                    continue
+                tid = pb_dict(vp.get(1, b"")).get(1, b"").decode()
+                vid = pb_dict(vp.get(8, b"")).get(1, b"").decode() or tid
+                out.append((vid, tid, ts, vp.get(4, 2) == 1, station_of(vp.get(7, b"").decode()),
+                            (struct.unpack("<f", pos[1])[0], struct.unpack("<f", pos[2])[0])))
+            except BAD_MESSAGE:
+                continue
+        return now, out
+
+    def update(self, msgs, now):
+        unknown = 0
+        for vid, tid, ts, stopped, stn, pos in msgs:
+            prev = self.tracks.get(vid)
+            if prev and prev[1] == tid and ts <= prev[4]:
+                prev[0].seen = now      # no new fix, but recent enough
+                continue
+            entry = self.trips.get(tid)
+            if tid and entry is None:
+                unknown += 1
+            if prev and prev[1] != tid:
+                self._left(prev, ts, pos)
+                del self.tracks[vid]
+                prev = None
+            if entry is None:
+                continue
+            if prev and ts - prev[4] > MAX_VP_GAP:
+                prev = None
+            m = self._match(entry[1], stn, stopped, ts, pos, prev)
+            if m is None and prev:
+                prev = None
+                m = self._match(entry[1], stn, stopped, ts, pos, None)
+            if m is None:
+                self.tracks.pop(vid, None)
+                continue
+            sd, nxt, standing, est = m
+            t = self.day(sd).find(tid, entry[0], entry[1])
+            own = self.tracks.get(t.owner)
+            if t.owner not in (None, vid) and own and own[0] is t and now - own[4] <= MAX_VP_AGE:
+                continue
+            t.owner, t.seen = vid, now
+            self.tracks[vid] = (t, tid, nxt, standing, ts, pos)
+            if prev and prev[0] is t:
+                self._passed(t, prev, nxt, standing, ts, pos)
+            elif nxt >= 2 and not standing:
+                i, sure = nxt - 1, nxt - 1 not in t.carried     # keep better values from before a gap or restart
+                self._book(t, i, None if sure and t.arr[i] is not None else est,
+                           None if sure and t.dep[i] is not None else est)
+            self._predict(t, nxt, standing, ts, est)
+        for vid in [v for v, x in self.tracks.items() if now - x[4] > DONE_AFTER]:
+            del self.tracks[vid]
+        return unknown
+
+    @staticmethod
+    def _estimate(sched, base, nxt, ts, pos):
+        """Delay against the schedule interpolated at the current position."""
+        if nxt == len(sched):
+            return ts - base - sched[-1][2]
+        p, x = sched[nxt - 1], sched[nxt]
+        frac = 0.5
+        if p[1][1] is not None and x[1][1] is not None:
+            dp, dx = _metres(p[1][1:], pos), _metres(x[1][1:], pos)
+            frac = dp / (dp + dx) if dp + dx > 0 else 0.5
+        return round(ts - (base + p[3] + frac * (x[2] - p[3])))
+
+    def _match(self, sched, stn, stopped, ts, pos, prev):
+        """(service day, index of the next stop, standing at the stop before it?, estimated delay) or None.
+        prev restricts it to a continuation of the same run."""
+        n = len(sched)
+        best = None
+        today = dt.datetime.fromtimestamp(ts, TZ).date()
+        days = (prev[0].base,) if prev else [service_midnight(today - dt.timedelta(days=k)) for k in (0, 1)]
+        for base in days:
+            for i, s in enumerate(sched):
+                if s[1][0] != stn:
+                    continue
+                known = s[1][1] is not None
+                near = _metres(s[1][1:], pos) if known else 0
+                if near > MAX_NEXT_M:
+                    continue
+                if stopped and near < 150 or i == n - 1 and known and near < AT_STOP_M:
+                    nxt, standing = i + 1, True
+                elif i == 0:
+                    continue
                 else:
-                    p = stops[idx - 1]
-                    frac = 0.5
-                    if pos and p[3] is not None and s[3] is not None:
-                        dp, dx = _dist2(p[3:], pos) ** 0.5, _dist2(pos, s[3:]) ** 0.5
-                        if dp + dx > 0:
-                            frac = dp / (dp + dx)
-                    at, booked = p[2] + frac * (s[2] - p[2]), p
-                delay = int(round(ts - (base + at)))
-                if best is None or abs(delay) < abs(best[0]):
-                    best = (delay, sd, booked)
-        if best is None or not JMK_DELAY_RANGE[0] <= best[0] <= JMK_DELAY_RANGE[1]:
-            continue
-        delay, sd, s = best
-        # Coupled vehicles report different trip ids of the same schedule: key on the schedule.
-        key = f"{route}|{s[1]}|{sd:%m%d}|{s[2]}"
-        if key in seen:
-            continue
-        seen.add(key)
-        if key in prev:
-            continue
-        out.append((route, s[1], day_type(sd) * 24 + (s[2] // 3600) % 24, delay))
-    state["seen"] = sorted(seen)
-    return now, out, unknown
+                    c = sched[i - 1][1]
+                    nxt, standing = i, c[1] is not None and _metres(c[1:], pos) < AT_STOP_M
+                est = self._estimate(sched, base, nxt, ts, pos)
+                if prev:
+                    if nxt < prev[2] or abs(est - self._estimate(sched, base, prev[2], prev[4], prev[5])) > 600:
+                        continue
+                    if best is None or nxt < best[1]:
+                        best = (base, nxt, standing, est)
+                elif best is None or abs(est) < abs(best[3]):
+                    best = (base, nxt, standing, est)
+        if best is None:
+            return None
+        base, nxt, standing, est = best
+        # Waiting at the origin long before the departure is fine, anything else is a wrong login.
+        if not (JMK_DELAY_RANGE[0] if nxt > 1 else -3600) <= est <= JMK_DELAY_RANGE[1]:
+            return None
+        return dt.datetime.fromtimestamp(base + 43200, TZ).date(), nxt, standing, est
+
+    @staticmethod
+    def _book(t, i, arr, dep):
+        """arr/dep None = leave as it is."""
+        lo, hi = JMK_DELAY_RANGE
+        for v, booked, pred in ((arr, t.arr, t.parr), (dep, t.dep, t.pdep)):
+            if v is not None:
+                booked[i], pred[i] = (v if lo <= v <= hi else None), None
+        t.carried.discard(i)
+
+    def _passed(self, t, prev, nxt, standing, ts, pos):
+        """Book the passages between two fixes of the same vehicle on the same trip."""
+        _, _, nxt0, standing0, ts0, pos0 = prev
+        if nxt == nxt0 and standing:
+            return      # has not moved on
+        path, points = [0.0], [pos0]
+        for i in range(nxt0, nxt):
+            c = t.sched[i][1]
+            points.append(c[1:] if c[1] is not None else points[-1])
+        points.append(pos)
+        for a, b in zip(points, points[1:]):
+            path.append(path[-1] + _metres(a, b))
+        start, end = ts0, ts
+        slack = max(0.0, ts - ts0 - path[-1] / CRUISE_MS)
+        if standing0 and standing:
+            start, end = start + slack / 2, end - slack / 2
+        elif standing0:
+            start += slack
+        elif standing:
+            end -= slack
+        if standing0 and nxt0 <= len(t.stops):
+            dep = round(start - t.base - t.stops[nxt0 - 1][2])
+            if nxt0 > 1 or dep >= -60:      # leaving the origin earlier is a move to another platform
+                self._book(t, nxt0 - 1, None, dep)
+        for k, i in enumerate(range(nxt0, nxt), 1):
+            at = start + (end - start) * (path[k] / path[-1] if path[-1] else 1)
+            _, sa, sd = t.stops[i]
+            stays = standing and i == nxt - 1 and nxt < len(t.stops)
+            self._book(t, i, round(at - t.base - sa), None if stays else round(at - t.base - sd))
+
+    def _left(self, prev, ts, pos):
+        t, _, nxt, _, ts0, _ = prev
+        n = len(t.stops)
+        end = t.sched[-1][1]
+        if (n - 3 <= nxt < n and nxt >= 2 and 0 < ts - ts0 <= MAX_VP_GAP and end[1] is not None
+                and _metres(end[1:], pos) < TERMINAL_M):
+            self._passed(t, prev, n, True, ts, end[1:])
+
+    @staticmethod
+    def _predict(t, nxt, standing, ts, est):
+        """The current delay becomes the prediction of all remaining stops."""
+        cur = None
+        for i in range(min(nxt, len(t.stops)) - 1, -1, -1):
+            cur = t.dep[i] if t.dep[i] is not None else t.arr[i]
+            if cur is not None:
+                break
+        if cur is None and nxt >= 2 and not standing:
+            cur = est
+        if standing and 2 <= nxt < len(t.stops):    # still at stop nxt - 1
+            i = nxt - 1
+            t.dep[i], t.pdep[i] = None, max(ts - t.base - t.stops[i][2], -MAX_ABS_DELAY if cur is None else cur)
+            cur = t.pdep[i] if cur is None else cur
+        if cur is not None and nxt < len(t.stops):
+            cur = max(cur, ts - t.base - t.stops[nxt][1])
+        for i in range(nxt, len(t.stops)):
+            t.predict(i, cur, cur)
+
+
+REGIONS = {"praha": Praha, "jmk": Jmk}
 
 
 def decay(cells, state, today):
@@ -489,53 +989,217 @@ def decay(cells, state, today):
 
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "stihnu-data delay archive"})
-    for attempt in range(3):
+    req = urllib.request.Request(url, headers={"User-Agent": "stihnu-data delay archive", "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        b = r.read()
+    return gzip.decompress(b) if b[:2] == b"\x1f\x8b" else b
+
+
+# ---------------------------------------------------------------- long-running poller
+
+def poll_forever(region, stop, period):
+    """Thread of one region; nothing that goes wrong here may end it or touch the other regions."""
+    while not stop.is_set():
+        t0 = time.time()
+        wait = period
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
-        except OSError:
-            if attempt == 2:
-                raise
-            time.sleep(5 * (attempt + 1))
+            r = region.ingest(fetch(FEEDS[region.name]), clock=t0)
+            if r:
+                print(f"{region.name}: {region.last} {r[0]} running, {r[1]} unknown trips", flush=True)
+        except Exception as e:
+            print(f"{region.name}: {type(e).__name__}: {e}", flush=True)
+            wait = min(period, 20)
+        stop.wait(max(1.0, t0 + wait - time.time()))
 
 
-def poll(region, sched_path, hist_path, state_path=None, raw_path=None):
-    with gzip.open(sched_path, "rb") as f:
-        trips = pickle.load(f)["trips"]
+def loop(outdir, sched_dir, minutes, every=20.0, publish=None):
+    end = time.time() + minutes * 60
+    stop, killed = threading.Event(), threading.Event()
+
+    def on_signal(*_):
+        killed.set()
+        stop.set()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, on_signal)
+    state_path = os.path.join(outdir, "state.json")
     states = {}
-    if state_path and os.path.exists(state_path):
+    if os.path.exists(state_path):
         with open(state_path) as f:
             states = json.load(f)
-    state = states.get(region, {})
-    raw = open(raw_path, "rb").read() if raw_path else fetch(FEEDS[region])
-    now, obs, unknown = (obs_praha if region == "praha" else obs_jmk)(raw, trips, state)
-    if now <= state.get("last", 0):
-        print(f"{region}: feed not newer than last poll, skipped")
+    regions = []
+    for name, cls in REGIONS.items():
+        try:
+            with gzip.open(os.path.join(sched_dir, f"{name}.pkl.gz"), "rb") as f:
+                trips = pickle.load(f)["trips"]
+        except Exception as e:
+            print(f"{name}: no schedule, region skipped: {type(e).__name__}: {e}", flush=True)
+            continue
+        regions.append(cls(name, trips, outdir, states.setdefault(name, {}), time.time()))
+    if not regions:
+        sys.exit("no schedule at all")
+    for r in regions:
+        threading.Thread(target=poll_forever, args=(r, stop, POLL_S[r.name]), daemon=True).start()
+
+    def checkpoint():
+        ok, changed = True, False
+        for r in regions:
+            try:
+                changed |= r.checkpoint()
+            except Exception as e:
+                print(f"{r.name}: checkpoint failed: {type(e).__name__}: {e}", flush=True)
+                ok = False
+        if changed:
+            write_json(state_path, states, separators=(",", ":"))
+            index(outdir, quiet=True)
+        return ok, changed
+
+    proc = None         # running publish command; the files must not change under it
+    while not stop.is_set():
+        due = min(end, time.time() + every * 60)
+        while time.time() < due and not stop.is_set():
+            stop.wait(min(5.0, max(0.1, due - time.time())))
+        if time.time() >= end or stop.is_set():
+            break
+        if proc and proc.poll() is None:
+            print("previous publish still running, checkpoint skipped", flush=True)
+            continue
+        if proc and proc.returncode:
+            print(f"publish failed ({proc.returncode}), trying again", flush=True)
+        if checkpoint()[1] and publish:
+            proc = subprocess.Popen(publish, shell=True, start_new_session=True)
+    stop.set()
+    if proc and proc.poll() is None:
+        if killed.is_set():     # seconds left: the final publish repeats it
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait()
+    ok, _ = checkpoint()
+    if publish and subprocess.run(publish, shell=True, start_new_session=True).returncode:
+        ok = False
+    if not ok:
+        sys.exit("final checkpoint or publish failed")
+
+
+# ---------------------------------------------------------------- v2 statistics
+
+def stats(region, rawdir, out, today=None):
+    """Reads one day at a time; memory is bounded by the number of distinct cells."""
+    today = today or dt.datetime.now(TZ).date()
+    rid, sid = {}, {}       # name -> provisional index
+    cells = {}              # (route, station, next, slot) -> [days, last day no., arrival bins, departure bins]
+    routes = {}             # (route, day type) -> [days, seen, cancelled]
+    days = []
+    empty = array.array("I", bytes(4 * (2 + 2 * NBINS2)))
+    band = [bisect.bisect_right(BANDS, h % 24) - 1 for h in range(72)]
+    edges, find = EDGES2, bisect.bisect_right
+    for n in range(STATS_DAYS, 0, -1):
+        d = today - dt.timedelta(days=n)
+        path = os.path.join(rawdir, raw_name(region, d))
+        if not os.path.exists(path):
+            continue
+        dno, dtype, rdays = len(days) + 1, day_type2(d), {}
+        for _, route, status, stops, *_ in read_raw(path):
+            r = rid.setdefault(route, len(rid))
+            items = [x.split(",") for x in stops.split(";")]
+            ids = [sid.setdefault(x[0], len(sid)) for x in items]
+            ids.append(-1)
+            last, seen = len(items) - 1, False
+            for i, x in enumerate(items):
+                arr, dep = x[3], x[4]
+                if not arr and not dep:
+                    continue
+                seen = True
+                if i == 0:
+                    arr = ""
+                if i == last:
+                    dep = ""
+                if not arr and not dep:
+                    continue
+                k = (r, ids[i], ids[i + 1], dtype * 8 + band[int(x[1] if i == last else x[2]) // 3600])
+                c = cells.get(k)
+                if c is None:
+                    c = cells[k] = empty[:]
+                if c[1] != dno:
+                    c[0] += 1
+                    c[1] = dno
+                if arr:
+                    c[2 + find(edges, int(arr))] += 1
+                if dep:
+                    c[2 + NBINS2 + find(edges, int(dep))] += 1
+            if seen or status == "cancelled":
+                rdays.setdefault(r, [0, 0])[status == "cancelled"] += 1
+        if rdays:
+            days.append(d)
+        for r, (seen, cancelled) in rdays.items():
+            x = routes.setdefault((r, dtype), [0, 0, 0])
+            x[0] += 1
+            x[1] += seen
+            x[2] += cancelled
+    if not days:
+        print(f"{region}: no raw data, nothing written")
         return
-    cells, meta = load_hist(hist_path)
-    decay(cells, state, dt.datetime.fromtimestamp(now, TZ).date())
-    for route, stn, slot, delay in obs:
-        k = (route, stn, slot)
-        h = cells.get(k)
-        if h is None:
-            h = cells[k] = [0] * NBINS
-        h[bin_of(delay)] += 1
-    if obs:
-        meta["since"] = meta["since"] or now
-    meta["updated"] = now
-    save_hist(hist_path, cells, meta)
-    state["last"] = now
-    state["observations"] = state.get("observations", 0) + len(obs)
-    states[region] = state
-    if state_path:
-        with open(state_path, "w") as f:
-            json.dump(states, f, separators=(",", ":"))
-    print(f"{region}: +{len(obs)} obs, {unknown} unknown trips, {len(cells)} cells, "
-          f"{os.path.getsize(hist_path)} B")
+
+    names, stations = sorted(rid), sorted(sid)
+    ri = {rid[x]: i for i, x in enumerate(names)}
+    si = {sid[x]: i for i, x in enumerate(stations)}
+    si[-1] = -1
+    b = bytearray(MAGIC)
+    b.append(2)
+    ymd = [d.year * 10000 + d.month * 100 + d.day for d in (days[0], days[-1])]
+    for v in (service_midnight(days[0]), int(time.time()), *ymd, len(days), len(edges), *map(zz, edges)):
+        _w_varint(b, v)
+    for lst in (names, stations):
+        _w_varint(b, len(lst))
+        for s in lst:
+            _w_str(b, s)
+    groups = {}
+    for k, c in cells.items():
+        groups.setdefault((ri[k[0]], si[k[1]], si[k[2]] + 1), []).append((k[3], c))
+    _w_varint(b, len(groups))
+    for g in sorted(groups):
+        for v in (*g, len(groups[g])):
+            _w_varint(b, v)
+        for slot, c in sorted(groups[g], key=lambda x: x[0]):
+            b.append(slot)
+            _w_varint(b, c[0])
+            for h in (c[2:2 + NBINS2], c[2 + NBINS2:]):
+                nz = [(j, v) for j, v in enumerate(h) if v]
+                b.append(len(nz))
+                for j, v in nz:
+                    b.append(j)
+                    _w_varint(b, v)
+    _w_varint(b, len(routes))
+    for (r, dtype), x in sorted((((ri[k[0]], k[1]), v) for k, v in routes.items())):
+        _w_varint(b, r)
+        b.append(dtype)
+        for v in x:
+            _w_varint(b, v)
+    write_atomic(out, gzip.compress(bytes(b), 9, mtime=0))
+    print(f"{region}: {len(days)} days, {len(cells)} cells -> {out} ({os.path.getsize(out)} B)")
 
 
-def index(d):
+def index2(d):
+    regions = {}
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".dl2"):
+            continue
+        with open(os.path.join(d, name), "rb") as f:
+            data = f.read()
+        b = gzip.decompress(data)
+        if b[:4] != MAGIC or b[4] != 2:
+            raise ValueError(f"{name}: not a v2 statistics file")
+        head, i = [], 5
+        for _ in range(5):
+            v, i = _varint(b, i)
+            head.append(v)
+        regions[name[:-4]] = {"file": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                              "updated": head[1], "firstDay": head[2], "lastDay": head[3], "calendarDays": head[4]}
+    write_json(os.path.join(d, "delays2.json"), {"version": 2, "regions": regions}, indent=1)
+    print(json.dumps(regions, indent=1))
+
+
+# ---------------------------------------------------------------- v1 index and dump
+
+def index(d, quiet=False):
     states = {}
     sp = os.path.join(d, "state.json")
     if os.path.exists(sp):
@@ -548,19 +1212,21 @@ def index(d):
         region = name[:-5]
         p = os.path.join(d, name)
         cells, meta = load_hist(p)
+        with open(p, "rb") as f:
+            data = f.read()
         regions[region] = {
             "file": name,
-            "size": os.path.getsize(p),
-            "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(),
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
             "since": meta["since"],
             "updated": meta["updated"],
             "cells": len(cells),
             "observations": sum(sum(h) for h in cells.values()),
         }
     idx = {"version": 1, "edges": EDGES, "regions": regions}
-    with open(os.path.join(d, "delays.json"), "w") as f:
-        json.dump(idx, f, indent=1)
-    print(json.dumps(idx, indent=1))
+    write_json(os.path.join(d, "delays.json"), idx, indent=1)
+    if not quiet:
+        print(json.dumps(idx, indent=1))
 
 
 def dump(path):
@@ -578,11 +1244,15 @@ def dump(path):
 def main(a):
     if a[:1] == ["sched"] and len(a) == 4:
         build_sched(a[1], a[2], a[3])
-    elif a[:1] == ["poll"] and len(a) >= 4:
-        opt = dict(zip(a[4::2], a[5::2]))
-        poll(a[1], a[2], a[3], opt.get("--state"), opt.get("--raw"))
+    elif a[:1] == ["loop"] and len(a) >= 6 and len(a) % 2 == 0:
+        opt = dict(zip(a[2::2], a[3::2]))
+        loop(a[1], opt["--sched-dir"], float(opt["--minutes"]), float(opt.get("--every", 20)), opt.get("--publish"))
     elif a[:1] == ["index"] and len(a) == 2:
         index(a[1])
+    elif a[:1] == ["stats"] and len(a) == 4:
+        stats(a[1], a[2], a[3])
+    elif a[:1] == ["index2"] and len(a) == 2:
+        index2(a[1])
     elif a[:1] == ["dump"] and len(a) == 2:
         dump(a[1])
     else:

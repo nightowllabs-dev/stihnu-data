@@ -1,0 +1,44 @@
+name: Delay statistics
+
+# Daily: build the v2 delay statistics (tools/delays/collect.py stats) from the raw files of the last 56 service days.
+# Writes only *.dl2 and delays2.json in the release `delays`; delays.yml owns the other assets.
+on:
+  schedule:
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: delay-stats
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  COLLECT: python3 -I tools/delays/collect.py
+  RELEASE: python3 -I tools/delays/release.py
+
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Raw files
+        run: $RELEASE get-raw raw 57
+
+      - name: Build
+        run: |
+          mkdir -p out
+          $COLLECT stats praha raw out/praha.dl2
+          $COLLECT stats jmk raw out/jmk.dl2
+          $COLLECT index2 out
+
+      - name: Publish
+        run: |
+          shopt -s nullglob
+          files=(out/*.dl2)
+          if [ ${#files[@]} -eq 0 ]; then echo "No raw data yet"; exit 0; fi
+          $RELEASE put "${files[@]}" out/delays2.json

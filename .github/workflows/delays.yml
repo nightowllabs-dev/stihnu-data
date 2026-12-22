@@ -1,7 +1,9 @@
 name: Delays
 
-# Every 10 minutes: poll the GTFS-RT feeds and fold the observed delays into per-region
-# histograms, published as assets of the `delays` release (see tools/delays/collect.py).
+# Near-continuous poller of the GTFS-RT feeds (see tools/delays/collect.py). A run polls for 75 minutes and publishes
+# every 20. Cron fires only every 35-65 minutes in practice, so the next run is already waiting in the concurrency
+# group and starts as soon as this one ends.
+# Assets: *.dlgz, state.json, delays.json in the release `delays`, raw/*.csv.gz in `delays-raw-YYYY-MM`.
 on:
   schedule:
     - cron: "*/10 * * * *"
@@ -15,15 +17,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TAG: delays
   PID_GTFS: https://data.pid.cz/PID_GTFS.zip
   JMK_GTFS: https://kordis-jmk.cz/gtfs/gtfs.zip
   COLLECT: python3 -I tools/delays/collect.py
+  RELEASE: python3 -I tools/delays/release.py
 
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +36,7 @@ jobs:
           lm() { curl -fsSIL --retry 2 "$1" | tr -d '\r' | awk -F': ' 'tolower($1)=="last-modified"{v=$2} END{print v}'; }
           v="$(lm "$PID_GTFS")|$(lm "$JMK_GTFS")"
           [ "$v" = "|" ] && v="$(TZ=Europe/Prague date +%F)"
-          echo "key=sched-v1-$(echo "$v" | sha1sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "key=sched-v2-$(echo "$v" | sha1sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Restore schedule lookup
         id: cache
@@ -42,7 +44,7 @@ jobs:
         with:
           path: sched
           key: ${{ steps.ver.outputs.key }}
-          restore-keys: sched-v1-
+          restore-keys: sched-v2-
 
       - name: Build schedule lookup
         id: build
@@ -63,26 +65,17 @@ jobs:
           path: sched
           key: ${{ steps.ver.outputs.key }}
 
-      - name: Previous histograms
+      # Fails (and stops the run) unless every asset was downloaded or is known not to exist yet.
+      # Three days: a trip of the day before yesterday may still wait for the histogram.
+      - name: Previous state
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          mkdir -p out
-          gh release download "$TAG" -D out -p '*.dlgz' -p state.json || true
+          $RELEASE get out praha.dlgz jmk.dlgz state.json
+          $RELEASE get-raw out/raw 3
 
-      - name: Prague (Golemio trip updates)
-        continue-on-error: true
-        run: $COLLECT poll praha sched/praha.pkl.gz out/praha.dlgz --state out/state.json
-
-      - name: South Moravia (KORDIS vehicle positions)
-        continue-on-error: true
-        run: $COLLECT poll jmk sched/jmk.pkl.gz out/jmk.dlgz --state out/state.json
-
-      - name: Index
-        run: $COLLECT index out
-
-      - name: Publish
+      # Raw files go first: a histogram must never be newer than the raw files it was built from.
+      - name: Poll and publish
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Delays" \
-            --notes "Departure delay histograms for Stihnu, updated every 10 minutes. Format: tools/delays/collect.py."
-          gh release upload "$TAG" out/*.dlgz out/state.json out/delays.json --clobber
+          exec $COLLECT loop out --sched-dir sched --minutes 75 --every 20 \
+            --publish "$RELEASE put out/raw/*.csv.gz out/*.dlgz out/state.json out/delays.json"
