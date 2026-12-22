@@ -86,8 +86,8 @@ jobs:
 
       - name: Build national GTFS (CIS JŘ + PID + IDS JMK, OSM positions)
         run: |
-          START="$(TZ=Europe/Prague date +%F)"
-          tools/cr/build_cr.sh "$PWD/work" "$PWD/gtfs-out" "$START" 14
+          START="$(TZ=Europe/Prague date -d yesterday +%F)"   # night rides of the previous service day still run
+          tools/cr/build_cr.sh "$PWD/work" "$PWD/gtfs-out" "$START" 15
           ls -la gtfs-out
 
       - name: Timetable pack
@@ -102,10 +102,10 @@ jobs:
             REMAP="--remap-api jmk-static/api.txt jmk-live/api.txt"
           fi
           OSM=""; [ -s walk.osm.pbf ] && OSM="--osm walk.osm.pbf"
-          START="$(TZ=Europe/Prague date +%F)"
-          java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$START" $REMAP $OSM \
+          START="$(TZ=Europe/Prague date -d yesterday +%F)"   # night rides of the previous service day still run
+          java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 15 --start "$START" $REMAP $OSM \
             || { [ -n "$OSM" ] && echo "::warning::build with OSM paths failed, retrying without" && \
-                 java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 14 --start "$START" $REMAP; }
+                 java -Xmx8g -jar tools/feed-builder.jar build gtfs-out/cr-gtfs.zip cr.bin --days 15 --start "$START" $REMAP; }
 
       - name: Index with the regional packs
         env: { GH_TOKEN: "${{ github.token }}" }
