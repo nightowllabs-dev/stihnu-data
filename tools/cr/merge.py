@@ -10,6 +10,8 @@ Rules
     A regional rail trip whose train number runs in CIS on an overlapping day is dropped. Where the
     regional trip id is what that region's real-time feed uses (PID), the CIS train is split by days
     and the matching part takes over the regional trip_id, so delays keep working.
+    Other regions' ids (JMK: one per calendar variant) are appended as aliases, "id|alias|alias",
+    which the app splits and resolves to the variant running that day.
   * Bus/MHD: a CIS trip is dropped when one regional trip serves ≥ 60 % (and ≥ 2) of its stops
     within 300 m at the same minute. Regional data wins: better coordinates, platforms, real time.
   * Regional ids are kept (real time needs them); CIS ids are already prefixed (CZ…, J…).
@@ -128,6 +130,7 @@ def main():
 
     # ---------- CIS rail: drop regional duplicates, inherit RT trip ids --------------------------------
     rail_rename = {}   # cis trip_id → [(new_trip_id, days)]
+    rail_alias = collections.defaultdict(list)   # cis trip_id → [(regional trip_id, days)] of the other regions
     if rail:
         cis_trips = {r["trip_id"]: r for r in rail.rows("trips.txt")}
         cdays = service_days(rail)
@@ -145,7 +148,14 @@ def main():
                 matched += 1
                 if tag in inherit:
                     rail_rename.setdefault(tid, []).append((rtid, common))
-        log(f"rail: {matched} regional rail trips replaced by full CIS trains, {len(rail_rename)} CIS trains take regional RT ids")
+                else:
+                    rail_alias[tid].append((rtid, common))
+        log(f"rail: {matched} regional rail trips replaced by full CIS trains, {len(rail_rename)} CIS trains take regional RT ids, "
+            f"{len(rail_alias)} get aliases")
+
+    def with_aliases(cis_id, new_id, days=None):
+        """new_id plus the aliases valid on [days] (all when None). '|' never occurs in source ids."""
+        return "|".join([new_id] + [r for r, d in rail_alias.get(cis_id, ()) if days is None or d & days])
 
     # ---------- CIS bus: drop trips that a regional feed already has --------------------------------
     drop_bus = set()
@@ -247,7 +257,7 @@ def main():
                     parts = rail_rename[r["trip_id"]]
                     orig = dict(r)
                     for new_id, days in parts:
-                        x = dict(orig); x["trip_id"] = new_id
+                        x = dict(orig); x["trip_id"] = with_aliases(r["trip_id"], new_id, days)
                         if name == "trips.txt":
                             sid = f"rt:{new_id}"
                             x["service_id"] = sid
@@ -258,7 +268,16 @@ def main():
                         covered = set().union(*(d for _, d in parts))
                         rest = service_days(rail).get(orig["service_id"], set()) if False else None
                         orig["_rest"] = covered
-                    w.writerow(fix(orig)) if name == "stop_times.txt" else w.writerow(fix(orig))
+                    cis_id = orig["trip_id"]
+                    fix(orig)
+                    orig["trip_id"] = with_aliases(cis_id, orig["trip_id"])
+                    w.writerow(orig)
+                    continue
+                if f is rail and r.get("trip_id") in rail_alias and name in ("trips.txt", "stop_times.txt"):
+                    cis_id = r["trip_id"]
+                    fix(r)
+                    r["trip_id"] = with_aliases(cis_id, r["trip_id"])
+                    w.writerow(r)
                     continue
                 if name == "stops.txt" and is_reg:
                     r["stop_name"] = city_name(f.tag, r)
@@ -293,12 +312,13 @@ def subtract_inherited_days(out, rail, rail_rename, log):
     extra = []
     keep = []
     for r in rows:
-        if r["trip_id"] in rail_rename:
-            covered = set().union(*(d for _, d in rail_rename[r["trip_id"]]))
+        cis_id = r["trip_id"].split("|", 1)[0]
+        if cis_id in rail_rename:
+            covered = set().union(*(d for _, d in rail_rename[cis_id]))
             rest = cdays.get(r["service_id"].split(":", 1)[-1] if r["service_id"].startswith("cisrail:") else r["service_id"], set()) - covered
             if not rest:
                 continue
-            sid = f"rest:{r['trip_id']}"
+            sid = f"rest:{cis_id}"
             r["service_id"] = sid
             extra += [(sid, d) for d in sorted(rest)]
         keep.append(r)

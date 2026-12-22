@@ -36,3 +36,7 @@ The [`Delays` workflow](.github/workflows/delays.yml) polls the realtime feeds a
   positions against the timetable; no cancellations), CC BY 4.0.
 
 GitHub disables scheduled workflows in public repositories after 60 days without activity in the repository.
+
+## live.json
+
+Switch for optional live sources in the app. Removing an id from `on` stops installed apps from calling that source within about an hour; deleting the file turns all of them off.

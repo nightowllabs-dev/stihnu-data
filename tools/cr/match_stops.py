@@ -45,6 +45,7 @@ class Tok(str):
 
 
 def tokens(s):
+    s = re.sub(r"\bAS\b", "aut.st.", s)   # bus station in CIS and Slovak names, not the town of Aš
     s = unicodedata.normalize("NFKD", s.lower().replace("ß", "ss"))
     s = "".join(c for c in s if not unicodedata.combining(c))
     out = []
