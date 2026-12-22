@@ -27,3 +27,7 @@ is stored. The binary format is documented in [`tools/delays/collect.py`](tools/
 - **IDS JMK**: KORDIS GTFS-RT vehicle positions (delay estimated from position against the timetable), CC BY 4.0.
 
 GitHub disables scheduled workflows in public repositories after 60 days without activity in the repository.
+
+## live.json
+
+Switch for optional live sources in the app. Removing an id from `on` stops installed apps from calling that source within about an hour; deleting the file turns all of them off.
