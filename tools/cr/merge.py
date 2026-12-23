@@ -12,8 +12,12 @@ Rules
     and the matching part takes over the regional trip_id, so delays keep working.
     Other regions' ids (JMK: one per calendar variant) are appended as aliases, "id|alias|alias",
     which the app splits and resolves to the variant running that day.
-  * Bus/MHD: a CIS trip is dropped when one regional trip serves ≥ 60 % (and ≥ 2) of its stops
-    within 300 m at the same minute. Regional data wins: better coordinates, platforms, real time.
+  * Bus/MHD: a CIS trip is dropped when its line's licence number is one the regional feed publishes (PID),
+    or when one regional trip serves ≥ 60 % (and ≥ 2) of its stops within 300 m at the same minute of the day
+    (a night ride is 24:30 in one feed and 0:30 in the other). Regional data wins: better coordinates,
+    platforms, real time.
+  * City stops: a CIS stop "Praha, Anděl" takes the name the regional feed's "Anděl" gets, so that the feed
+    builder makes them one station. Its stop_id stays: favourites are saved by it.
   * Regional ids are kept (real time needs them); CIS ids are already prefixed (CZ…, J…).
     Colliding ids from a later feed are prefixed with "<tag>:".
 """
@@ -82,6 +86,41 @@ def train_numbers(feed, trips):
     return nums
 
 
+def licences(feed, trips):
+    """CIS line numbers of the routes that have trips in the feed (PID's route_sub_agencies.txt)."""
+    running = {t["route_id"] for t in trips.values()}
+    return {r["route_licence_number"].strip() for r in feed.rows("route_sub_agencies.txt")
+            if r["route_id"] in running and (r.get("route_licence_number") or "").strip().isdigit()}
+
+
+# City MHD stops of regional feeds carry no town in their name ("Hlavní nádraží" in Praha and Brno).
+CITY_ZONES = {"pid": ("Praha", lambda z: "P" in z.split(",")), "jmk": ("Brno", lambda z: z in ("100", "101"))}
+# Names are unique within a city, so a CIS stop further away than this from its namesake is a wrong geocode at most;
+# the feed builder moves such stops to the surveyed ones up to the same distance.
+SAME_CITY_KM = 15.0
+
+
+def km(a, b):
+    return math.hypot((a[0] - b[0]) * 111.2, (a[1] - b[1]) * 71.7)
+
+
+def city_twins(cis_rows, regional_stops):
+    """CIS stop_id → regional name for "<city>, <name>". regional_stops: [(city, original name, output name, (lat, lon))]."""
+    by = collections.defaultdict(list)
+    for city, name, out_name, pos in regional_stops:
+        by[f"{city}, {name}".casefold()].append((out_name, pos))
+    out = {}
+    for r in cis_rows:
+        near = by.get(r["stop_name"].casefold())
+        if not near or not r.get("stop_lat"):
+            continue
+        pos = (float(r["stop_lat"]), float(r["stop_lon"]))
+        name, at = min(near, key=lambda x: km(pos, x[1]))
+        if km(pos, at) <= SAME_CITY_KM and name != r["stop_name"]:
+            out[r["stop_id"]] = name
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -105,11 +144,13 @@ def main():
     reg = {}
     drop_regional = collections.defaultdict(set)    # tag → trip ids
     rail_index = collections.defaultdict(list)      # train number → [(tag, trip_id, days)]
-    event_index = collections.defaultdict(set)      # (cell, minute) → {(tag, trip_id)}
+    event_index = collections.defaultdict(set)      # (cell, minute of the day) → {(tag, trip_id)}
+    regional_lines = set()                          # CIS line numbers published by regional feeds
     for f in regional:
         routes = {r["route_id"]: r for r in f.rows("routes.txt")}
         trips = {r["trip_id"]: r for r in f.rows("trips.txt")}
         sdays = service_days(f)
+        regional_lines |= licences(f, trips)
         stops = {r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"])) for r in f.rows("stops.txt") if r.get("stop_lat")}
         rail_trips = {t: r for t, r in trips.items() if routes.get(r["route_id"], {}).get("route_type") in ("2",) or
                       100 <= int(routes.get(r["route_id"], {}).get("route_type") or 3) < 200}
@@ -124,7 +165,7 @@ def main():
             t = secs(r["departure_time"] or r["arrival_time"])
             if p is None or t is None:
                 continue
-            event_index[(cell(*p), t // 60)].add((f.tag, tid)); n += 1
+            event_index[(cell(*p), t // 60 % 1440)].add((f.tag, tid)); n += 1
         reg[f.tag] = dict(trips=trips, sdays=sdays)
         log(f"{f.tag}: {len(trips)} trips ({len(rail_trips)} rail), {n} bus/tram stop events indexed")
 
@@ -162,7 +203,12 @@ def main():
     if bus:
         stops = {r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"])) for r in bus.rows("stops.txt")}
         cur, events = None, []
+        by_line = 0
         def judge(tid, ev):
+            nonlocal by_line
+            if tid.split("/", 1)[0] in regional_lines:
+                drop_bus.add(tid); by_line += 1
+                return
             if len(ev) < 2:
                 return
             counts = collections.Counter()
@@ -171,7 +217,7 @@ def main():
                 for dy in (-1, 0, 1):
                     for dx in (-1, 0, 1):
                         for dm in (-1, 0, 1):
-                            hit |= event_index.get(((cy + dy, cx + dx), m + dm), set())
+                            hit |= event_index.get(((cy + dy, cx + dx), (m + dm) % 1440), set())
                 counts.update(hit)
             if counts:
                 best = counts.most_common(1)[0][1]
@@ -188,7 +234,7 @@ def main():
                 events.append((cell(*p), t // 60))
         if cur is not None:
             judge(cur, events)
-        log(f"bus: {len(drop_bus)} CIS trips already in regional feeds → dropped")
+        log(f"bus: {len(drop_bus)} CIS trips already in regional feeds → dropped ({by_line} by line number)")
     event_index.clear()
 
     # ---------- write merged feed ---------------------------------------------------------------------
@@ -214,9 +260,7 @@ def main():
                "service_id": "service", "from_route_id": "route", "to_route_id": "route"}
     DEFINES = {"agency.txt": "agency_id", "stops.txt": "stop_id", "routes.txt": "route_id", "trips.txt": "trip_id"}
     extra_services = []
-    # City MHD stops of regional feeds carry no town in their name ("Hlavní nádraží" in Praha and Brno).
-    # Where such a name also exists in another feed, prepend the city, like the CIS MHD names.
-    CITY_ZONES = {"pid": ("Praha", lambda z: "P" in z.split(",")), "jmk": ("Brno", lambda z: z in ("100", "101"))}
+    # Where a city stop's name also exists in another feed, prepend the city, like the CIS MHD names.
     names_by_feed = {f.tag: {r["stop_name"] for r in f.rows("stops.txt")} for f, _ in sources}
     def city_name(tag, r):
         rule = CITY_ZONES.get(tag)
@@ -228,6 +272,13 @@ def main():
         if any(r["stop_name"] in names for t, names in names_by_feed.items() if t != tag):
             return f"{city}, {r['stop_name']}"
         return r["stop_name"]
+    twins = {}
+    if bus:
+        twins = city_twins(bus.rows("stops.txt"), [
+            (CITY_ZONES[f.tag][0], r["stop_name"], city_name(f.tag, r), (float(r["stop_lat"]), float(r["stop_lon"])))
+            for f in regional if f.tag in CITY_ZONES for r in f.rows("stops.txt")
+            if r.get("stop_lat") and CITY_ZONES[f.tag][1](r.get("zone_id") or "")])
+        log(f"city stops: {len(twins)} CIS stops named like their regional twin")
     for f, is_reg in sources:
         # ids this feed defines that an earlier feed already used get prefixed
         clash = collections.defaultdict(set)
@@ -281,6 +332,8 @@ def main():
                     continue
                 if name == "stops.txt" and is_reg:
                     r["stop_name"] = city_name(f.tag, r)
+                if name == "stops.txt" and f is bus and r["stop_id"] in twins:
+                    r["stop_name"] = twins[r["stop_id"]]
                 w.writerow(fix(r))
             if name in DEFINES:
                 for r in f.rows(name):

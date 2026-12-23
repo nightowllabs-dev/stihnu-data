@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "41 2 * * *"   # nightly; CIS JŘ publishes overnight
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the pack (off = only keep it as an artifact, to check a change first)
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -115,7 +120,16 @@ jobs:
           cp cr.bin.gz out/cr.ttgz
           java -jar tools/feed-builder.jar index out
 
+      - name: Keep the pack for checking
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr-pack
+          path: out/cr.ttgz
+          retention-days: 5
+
       - name: Publish
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
         env: { GH_TOKEN: "${{ github.token }}" }
         run: gh release upload "$TAG" out/cr.ttgz out/index.json --clobber
 

@@ -8,7 +8,7 @@ e.g. Říčany [PY] from Říčany [BO]. Coordinates come from --coords (CSV wri
 stop_key,lat,lon). Stops without coordinates are dropped from trips and listed in _missing_stops.csv;
 _stops_all.csv lists every stop key with its call count (input for the matcher).
 """
-import argparse, collections, csv, datetime as dt, hashlib, io, os, sys, zipfile
+import argparse, collections, csv, datetime as dt, hashlib, io, os, re, sys, zipfile
 
 MODE = {"A": 3, "E": 0, "L": 6, "M": 1, "P": 4, "T": 11, "": 3}
 DAY_CODES = {"1", "2", "3", "4", "5", "6", "7", "X", "+"}
@@ -315,6 +315,33 @@ def town_names(coords):
     return out
 
 
+# ODIS (Moravian-Silesian region): on the bus and at stops it is the last three digits (882677 and 884677 are both "677").
+ODIS_PREFIXES = {"871", "872", "873", "874", "882", "883", "884", "902", "903", "904", "905", "912"}
+CARRIER_BRANDS = {"STUDENT AGENCY": "RegioJet", "RegioJet": "RegioJet", "FlixBus": "FlixBus", "Leo Express": "Leo Express"}
+
+
+def carrier_brand(name):
+    """Short name of a carrier without its legal form, None when too long for a line badge."""
+    for prefix, brand in CARRIER_BRANDS.items():
+        if name.lower().startswith(prefix.lower()):
+            return brand
+    short = re.sub(r",?\s*(spol\.?\s*)?(s\.?\s*r\.?\s*o\.?|a\.\s*s\.|k\.\s*s\.)\s*$", "", name).strip(" ,.")
+    return short if 0 < len(short) <= 12 else None
+
+
+def line_label(num, typ, carrier):
+    """What passengers know a line by; CIS numbers have 6 digits."""
+    if len(num) != 6 or not num.isdigit():
+        return num
+    if num.startswith("000"):       # international coaches: nobody uses the number, they run under the carrier's name
+        return carrier_brand(carrier) or "Bus"
+    if num.startswith("103"):       # sightseeing buses in Praha: "907" would look like the night line
+        return num
+    if typ == "A" or (num[:3] in ODIS_PREFIXES and int(num[3:]) >= 200):
+        return str(int(num[3:]))    # city MHD is known by its local number (895010 → "10" in Olomouc)
+    return num
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("jdf", help="JDF.zip from CIS (zip of per-line zips) or a directory of them")
@@ -415,14 +442,8 @@ def main():
         srows.append(["P" + stop_id(k), nm, lat, lon, 1, "", int(coords[k][2]), okres])
         srows.append([stop_id(k), nm, lat, lon, 0, "P" + stop_id(k), int(coords[k][2]), okres])
     w("stops.txt", ["stop_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station", "stihnu_approx_position", "stihnu_district"], srows)
-    def short(line):
-        # CIS line numbers are 6 digits; city MHD (typ A) is known by its local number (895010 → "10" in Olomouc)
-        num = line["num"]
-        if line["typ"] == "A" and len(num) == 6 and num.isdigit():
-            return str(int(num[3:]))
-        return num
     w("routes.txt", ["route_id", "agency_id", "route_short_name", "route_long_name", "route_type"],
-      [[rid, t["agency"], short(t["line"]), t["line"]["name"], MODE.get(t["line"]["mode"], 3)] for rid, t in routes.items()])
+      [[rid, t["agency"], line_label(t["line"]["num"], t["line"]["typ"], t["agency_name"]), t["line"]["name"], MODE.get(t["line"]["mode"], 3)] for rid, t in routes.items()])
     w("trips.txt", ["route_id", "service_id", "trip_id", "trip_headsign"],
       [[rid, sid, f"{t['line']['num']}/{t['line']['rozl']}/{t['trip']}/{t['batch']}", stop_name(seq[-1][0])] for t, rid, sid, seq in out_trips])
     rows = []
