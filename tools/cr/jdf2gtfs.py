@@ -337,7 +337,7 @@ def line_label(num, typ, carrier):
         return carrier_brand(carrier) or "Bus"
     if num.startswith("103"):       # sightseeing buses in Praha: "907" would look like the night line
         return num
-    if typ == "A" or (num[:3] in ODIS_PREFIXES and int(num[3:]) >= 200):
+    if typ == "A" or num[:3] in ODIS_PREFIXES:
         return str(int(num[3:]))    # city MHD is known by its local number (895010 → "10" in Olomouc)
     return num
 
