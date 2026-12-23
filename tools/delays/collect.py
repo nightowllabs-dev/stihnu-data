@@ -691,7 +691,8 @@ BAD_MESSAGE = (IndexError, KeyError, ValueError, TypeError, AttributeError, stru
 
 class Praha(Region):
     """TripUpdates: a running trip carries arrival and departure delays of all its stops, passed and future ones.
-    It disappears as soon as it is finished. Until its vehicle is tracked every delay is exactly 0."""
+    It disappears as soon as it is finished. Until its vehicle is tracked every delay is exactly 0.
+    start_date is the UTC date of the departure, so a night trip scheduled at 25:00 carries the next service day."""
 
     def parse(self, raw):
         now, ents = feed_entities(raw)
@@ -732,9 +733,12 @@ class Praha(Region):
             if entry is None:
                 unknown += 1
                 continue
+            route, sched = entry
+            # The feed knows a trip a few hours ahead at most.
+            if sched[0][3] >= 86400 and service_midnight(sd) + sched[0][3] - now > 12 * 3600:
+                sd -= dt.timedelta(days=1)
             if not 0 <= (today - sd).days < KEEP_DAYS:     # only days loaded at the start
                 continue
-            route, sched = entry
             tracked = any(a or d for _, _, a, d in stus)
             t = self.day(sd).find(tid, route, sched, create=tracked or cancelled)
             if t is None:

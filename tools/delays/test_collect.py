@@ -256,6 +256,17 @@ class PrahaTest(Base):
         self.assertEqual({k[2] for k in self.hist()}, {23, 0})
         self.assertNotIn(DAY, self.r.days)
 
+    def test_night_trip_dated_by_utc(self):
+        """A trip at 25:30 is announced with the next day's date, one at 24:30 with its own."""
+        self.trips |= {"L": ("92", sched(25 * 3600 + 1800)), "E": ("93", sched(24 * 3600 + 1800))}
+        self.start(BASE + 88000)
+        late = lambda delays: trip_update("L", delays, day=DAY + dt.timedelta(days=1))
+        self.poll(88300, trip_update("E", [(0, 20), (20, 20), (20, 20), (20, 20)]))
+        self.poll(91800 + 60, late([(0, 30), (60, 60), (60, 60), (60, 60)]))
+        self.assertEqual(self.stops("L"), ["0,30", ",", ",", ","])
+        self.assertEqual(self.stops("E")[0], "0,20")
+        self.assertFalse(os.path.exists(self.r.raw_path(DAY + dt.timedelta(days=1))))
+
     def test_static_feed_change(self):
         self.start(BASE + H8)
         self.poll(H8 + 60, trip_update("T", [(0, 5)] * 4))
