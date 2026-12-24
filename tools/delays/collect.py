@@ -5,6 +5,7 @@ Stdlib only.
 
   collect.py sched <region> <gtfs.zip> <out.pkl.gz>
       Build the schedule lookup (trip -> route, stops with scheduled times and position) from a static feed.
+      An older lookup with other trips is kept as <out without .pkl.gz>.prev.pkl.gz.
   collect.py loop <outdir> --sched-dir <dir> --minutes M [--every MIN] [--publish CMD]
       Poll all regions for M minutes. Every MIN (20) minutes, at the end and on SIGTERM/SIGINT write a
       checkpoint: <outdir>/raw/*.csv.gz, *.dlgz, state.json, delays.json; then run the shell command CMD.
@@ -87,6 +88,9 @@ NBINS = len(EDGES) + 1
 HALF_LIFE_DAYS = 42     # counts decay daily so old timetables fade and the file stays < 5 MB
 MAX_ABS_DELAY = 3 * 3600
 POLL_S = {"praha": 150, "jmk": 60}
+MIN_FIT_VEHICLES = 10   # fewer say nothing about the version of the schedule
+MIN_FIT = 0.5
+MAX_FIT_DELAY = 1200
 CARRY_MAX = 600         # a vanished trip's predictions are trusted at most this long after it was last seen
 DONE_AFTER = 1800       # a trip missing this long is over: add it to the v1 histogram
 KEEP_DAYS = 2           # service days kept open (today and yesterday)
@@ -224,6 +228,15 @@ def _csv(zf, name):
         yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
 
 
+def prev_sched(path):
+    return path.removesuffix(".pkl.gz") + ".prev.pkl.gz"
+
+
+def load_sched(path):
+    with gzip.open(path, "rb") as f:
+        return pickle.load(f)["trips"]
+
+
 def build_sched(region, zpath, out):
     zf = zipfile.ZipFile(zpath)
     names = set(zf.namelist())
@@ -266,6 +279,14 @@ def build_sched(region, zpath, out):
     for tid, lst in stops.items():
         lst.sort(key=lambda x: x[0])
         trips[tid] = (trip_route[tid], lst)     # lst: (stop_sequence, (station, lat, lon), arr, dep)
+    if os.path.exists(out):
+        try:
+            changed = load_sched(out) != trips
+        except Exception as e:
+            print(f"{region}: old schedule dropped: {type(e).__name__}: {e}")
+            changed = False
+        if changed:
+            os.replace(out, prev_sched(out))
     with gzip.open(out, "wb", compresslevel=6) as f:
         pickle.dump({"region": region, "built": int(time.time()), "trips": trips}, f, protocol=pickle.HIGHEST_PROTOCOL)
     print(f"{region}: {len(trips)} trips -> {out}")
@@ -778,12 +799,35 @@ class Jmk(Region):
     A vehicle that switched trips near the last stop of the old one has arrived there; otherwise the last delay is
     carried to the remaining stops like a prediction (Trip.vanish). Delays outside JMK_DELAY_RANGE are dropped,
     fixes older than MAX_VP_AGE ignored. Coupled vehicles run trips of the same schedule: one record, first vehicle
-    counts. There is no information about cancelled trips."""
+    counts. There is no information about cancelled trips.
+    trip_ids are renumbered with every static feed, but the live feed follows only hours later (static at 6:30, live
+    around midnight). So the version of the schedule that the vehicles fit is used, and none if they fit no version."""
     by_schedule = True
 
     def __init__(self, *a):
         super().__init__(*a)
         self.tracks = {}    # vehicle -> (trip record, trip_id, next stop index, standing, fix time, position)
+        self.versions = [self.trips]
+        self.fits = True
+
+    def _choose(self, msgs):
+        """Sets trips to the version that most vehicles fit. The right one fits about 90 % of them, a wrong one 3 %."""
+        logged = [m for m in msgs if m[1]]
+        if len(logged) < MIN_FIT_VEHICLES:
+            return
+        def fit(trips):
+            n = 0
+            for _, tid, ts, stopped, stn, pos in logged:
+                m = self._match(trips[tid][1], stn, stopped, ts, pos, None) if tid in trips else None
+                n += m is not None and m[3] <= MAX_FIT_DELAY
+            return n / len(logged)
+        share, best = max(((fit(v), v) for v in self.versions), key=lambda x: x[0])
+        if (share >= MIN_FIT) != self.fits or best is not self.trips and share >= MIN_FIT:
+            print(f"{self.name}: {share:.0%} of vehicles fit schedule version {self.versions.index(best)}", flush=True)
+            self.tracks.clear()
+        self.fits = share >= MIN_FIT
+        if self.fits:
+            self.trips = best
 
     def parse(self, raw):
         now, ents = feed_entities(raw)
@@ -807,6 +851,9 @@ class Jmk(Region):
         return now, out
 
     def update(self, msgs, now):
+        self._choose(msgs)
+        if not self.fits:
+            return sum(1 for m in msgs if m[1])
         unknown = 0
         for vid, tid, ts, stopped, stn, pos in msgs:
             prev = self.tracks.get(vid)
@@ -1032,13 +1079,19 @@ def loop(outdir, sched_dir, minutes, every=20.0, publish=None):
             states = json.load(f)
     regions = []
     for name, cls in REGIONS.items():
+        path = os.path.join(sched_dir, f"{name}.pkl.gz")
         try:
-            with gzip.open(os.path.join(sched_dir, f"{name}.pkl.gz"), "rb") as f:
-                trips = pickle.load(f)["trips"]
+            trips = load_sched(path)
         except Exception as e:
             print(f"{name}: no schedule, region skipped: {type(e).__name__}: {e}", flush=True)
             continue
-        regions.append(cls(name, trips, outdir, states.setdefault(name, {}), time.time()))
+        r = cls(name, trips, outdir, states.setdefault(name, {}), time.time())
+        if isinstance(r, Jmk) and os.path.exists(prev_sched(path)):
+            try:
+                r.versions.append(load_sched(prev_sched(path)))
+            except Exception as e:
+                print(f"{name}: no previous schedule: {type(e).__name__}: {e}", flush=True)
+        regions.append(r)
     if not regions:
         sys.exit("no schedule at all")
     for r in regions:
@@ -1085,6 +1138,21 @@ def loop(outdir, sched_dir, minutes, every=20.0, publish=None):
 
 # ---------------------------------------------------------------- v2 statistics
 
+def observed_hours(rows):
+    """Scheduled hours in which at least half of the stops of the seen trips were recorded. The rest of the hour's records
+    come from an outage or from trips matched to a wrong schedule, both select unusual delays."""
+    n = {}
+    for _, _, status, stops, *_ in rows:
+        if status == "cancelled":
+            continue
+        for x in stops.split(";"):
+            x = x.split(",")
+            c = n.setdefault(int(x[2] or x[1]) // 3600, [0, 0])
+            c[0] += 1
+            c[1] += bool(x[3] or x[4])
+    return {h for h, (total, seen) in n.items() if 2 * seen >= total}
+
+
 def stats(region, rawdir, out, today=None):
     """Reads one day at a time; memory is bounded by the number of distinct cells."""
     today = today or dt.datetime.now(TZ).date()
@@ -1101,6 +1169,7 @@ def stats(region, rawdir, out, today=None):
         if not os.path.exists(path):
             continue
         dno, dtype, rdays = len(days) + 1, day_type2(d), {}
+        good = observed_hours(read_raw(path))
         for _, route, status, stops, *_ in read_raw(path):
             r = rid.setdefault(route, len(rid))
             items = [x.split(",") for x in stops.split(";")]
@@ -1109,7 +1178,7 @@ def stats(region, rawdir, out, today=None):
             last, seen = len(items) - 1, False
             for i, x in enumerate(items):
                 arr, dep = x[3], x[4]
-                if not arr and not dep:
+                if not arr and not dep or int(x[2] or x[1]) // 3600 not in good:
                     continue
                 seen = True
                 if i == 0:

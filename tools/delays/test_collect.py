@@ -409,6 +409,25 @@ class JmkTest(Base):
         self.poll(H8 + 570, ("v", "777", H8 + 570, "U3Z1", 1.6))
         self.assertEqual(list(self.rows()), ["T"])
 
+    def test_schedule_version(self):
+        """The live feed keeps the numbering of the previous static feed for hours."""
+        old = {f"{i}": (f"{i}", sched(H8, first=10 * i)) for i in range(12)}
+        new = {f"{i}": old[f"{(i + 1) % 12}"] for i in range(12)}
+        def vehicles(t, trips):
+            return [(f"v{i}", f"{i}", t, trips[f"{i}"][1][2][1][0] + "Z1", 1.5) for i in range(12)]
+        self.trips = new
+        self.start(BASE + H8)
+        self.poll(H8 + 510, *vehicles(H8 + 510, old))
+        self.r.checkpoint()
+        self.assertEqual((self.r.days, self.r.fits), ({}, False))   # rather nothing than wrong trips
+        self.r.versions.append(old)
+        self.poll(H8 + 520, *vehicles(H8 + 520, old))
+        self.r.checkpoint()
+        self.assertIs(self.r.trips, old)
+        self.assertEqual({r[1] for r in self.rows().values()}, set(old))
+        self.poll(H8 + 530, *vehicles(H8 + 530, new))
+        self.assertIs(self.r.trips, new)
+
     def test_wrong_login(self):
         self.start(BASE + H8)
         self.poll(H8 - 1000, ("v", "T", H8 - 1000, "U3Z1", 1.5))
@@ -463,6 +482,15 @@ class StatsTest(Base):
         os.makedirs(os.path.join(self.out, "raw"), exist_ok=True)
         d.save(os.path.join(self.out, "raw", c.raw_name("praha", day)))
 
+    def test_outage_is_left_out(self):
+        s, late = sched(H8, n=3), sched(H8 + 7200, n=3)
+        self.write(DAY, [("A", "9", False, s, [(1, 1)] * 3), ("B", "9", False, late, [(None, None), (None, 3000), (None, None)])])
+        out = os.path.join(self.out, "praha.dl2")
+        c.stats("praha", os.path.join(self.out, "raw"), out, DAY + dt.timedelta(days=1))
+        v = read_v2(out)
+        self.assertEqual(sum(sum(a.values()) + sum(d.values()) for _, a, d in v["cells"].values()), 4)
+        self.assertEqual(list(v["routes"].values()), [(1, 1, 0)])
+
     def test_day_types(self):
         for d, v1, v2 in (("2026-12-22", 0, 0), ("2026-12-23", 0, 3), ("2026-12-24", 2, 2), ("2026-12-26", 2, 2),
                           ("2026-12-31", 0, 3), ("2027-01-01", 2, 2), ("2027-01-02", 1, 1), ("2027-01-04", 0, 0),
@@ -514,6 +542,15 @@ class StatsTest(Base):
         c.build_sched("praha", z, out)
         self.assertEqual(c.pickle.load(gzip.open(out))["trips"], {
             "T": ("9", [(1, ("U1", 49.1, 16.1), 86400, 86400), (2, ("U2", 49.2, 16.2), 90000, 90060)])})
+        out = os.path.join(self.out, "jmk.pkl.gz")
+        prev = c.prev_sched(out)
+        c.build_sched("jmk", z, out)
+        c.build_sched("jmk", z, out)
+        self.assertFalse(os.path.exists(prev))              # nothing changed
+        with gzip.open(out, "wb") as f:
+            c.pickle.dump({"trips": {"old": 1}}, f)
+        c.build_sched("jmk", z, out)
+        self.assertEqual((c.load_sched(prev), list(c.load_sched(out))), ({"old": 1}, ["T"]))
 
 
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
