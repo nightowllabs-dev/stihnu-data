@@ -71,6 +71,50 @@ def stop_name(key):
     return ", ".join(x for x in (obec, cast, misto) if x)
 
 
+def bare(key):
+    """MHD-style stop of an older batch: a name alone, no town, no district. "Chebská" is then one stop in every town."""
+    _, cast, misto, okres, _ = key.split("|")
+    return not (cast or misto or okres)
+
+
+def place_bare_stops(trips):
+    """Gives [bare] stops the district of their line, as newer batches do, so that towns don't share a stop.
+
+    The district comes from the same line's other stops, else from lines licensed by the same office (first three
+    digits of the number). When neither knows it, the office itself keeps the stops apart. O(calls)."""
+    by_line = collections.defaultdict(collections.Counter)
+    by_office = collections.defaultdict(collections.Counter)
+    for t in trips:
+        num = t["line"]["num"]
+        for k, *_ in t["seq"]:
+            okres = k.split("|")[3]
+            if okres:
+                by_line[num][okres] += 1
+                by_office[num[:3]][okres] += 1
+    moved = {}
+    for t in trips:
+        num = t["line"]["num"]
+        if not any(bare(s[0]) for s in t["seq"]):
+            continue
+        known = by_line.get(num) or by_office.get(num[:3])
+        okres = known.most_common(1)[0][0] if known else ""
+        for i, s in enumerate(t["seq"]):
+            if bare(s[0]):
+                name = s[0].split("|")[0]
+                key = f"{name}|||{okres}|CZ" if okres else f"{name}||||CZ:{num[:3]}"
+                moved.setdefault(s[0], set()).add(key)
+                if s[0] in stats_hints:
+                    stats_hints[key].update(stats_hints[s[0]])
+                t["seq"][i] = (key,) + tuple(s[1:])
+    return moved
+
+
+def is_border_check(key, num):
+    """"Mikulov, CLO" of an international coach is the customs check: nobody gets on or off there, though CIS has no
+    mark for it. City and regional buses do stop at borders."""
+    return num.startswith("000") and re.search(r"\bCLO\b", stop_name(key)) is not None
+
+
 def stop_id(key):
     return "J" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
@@ -377,6 +421,9 @@ def main():
             log(f"  {os.path.basename(p)}: {type(e).__name__}: {e}")
     log(f"batches: {len(batches)}, trips: {len(trips)}, {dict(stats)}")
 
+    moved = place_bare_stops(trips)
+    log(f"stops without a town: {len(moved)}, shared by several towns: {sum(len(v) > 1 for v in moved.values())}")
+
     # drop exact duplicates (same line, stops, times and days) coming from overlapping batch versions
     seen = set(); uniq = []
     for t in trips:
@@ -450,8 +497,9 @@ def main():
     for t, rid, sid, seq in out_trips:
         tid = f"{t['line']['num']}/{t['line']['rozl']}/{t['trip']}/{t['batch']}"
         for i, (s, ar, de, _) in enumerate(seq):
-            rows.append([tid, hms(ar), hms(de), stop_id(s), i + 1])
-    w("stop_times.txt", ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"], rows)
+            closed = int(is_border_check(s, t["line"]["num"]))
+            rows.append([tid, hms(ar), hms(de), stop_id(s), i + 1, closed, closed])
+    w("stop_times.txt", ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence", "pickup_type", "drop_off_type"], rows)
     w("calendar_dates.txt", ["service_id", "date", "exception_type"],
       [[sid, d.strftime("%Y%m%d"), 1] for days, sid in services.items() for d in sorted(days)])
     w("feed_info.txt", ["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_start_date", "feed_end_date"],
