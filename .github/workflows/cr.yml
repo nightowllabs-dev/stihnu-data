@@ -95,6 +95,10 @@ jobs:
           tools/cr/build_cr.sh "$PWD/work" "$PWD/gtfs-out" "$START" 15
           ls -la gtfs-out
 
+      - name: Look for nonsense
+        continue-on-error: true
+        run: python3 tools/cr/check_gtfs.py gtfs-out/cr-gtfs.zip
+
       - name: Timetable pack
         run: |
           # IDS JMK trips come from an archived build: map their ids to the live feed (api.txt pairs).
